@@ -10,7 +10,7 @@ Agnodrm is the AGNOS device / DRM model: udev enumeration and DRM/KMS device-nod
 |------|------|------------|
 | Subprocess calls | Command injection | An explicit argv and an empty env, with no shell anywhere. The library's own calls use absolute paths; `netns_run_ip`, `agnodrm_run_capture` and `agnodrm_run_checked` are public and run the argv they are given |
 | udev parsing | Hostile text from `udevadm` | A repeated `P:` or a `..` path is refused. A device can still hide its own block or forge one through a value holding a blank line, so a listing is not proof a device exists. A rule validator denies `RUN`, `PROGRAM` and friends |
-| DRM ioctls | A non-DRM node, an interrupted ioctl | A node must be a character device that answers the version ioctl; bounded retry on `EINTR` |
+| DRM ioctls | A non-DRM node, an interrupted ioctl, an answer larger than it should be | A node must be a character device that answers the version ioctl; bounded retry on `EINTR`; string lengths, connectors and modes are capped. Every query is read only |
 | journald | Field forgery by newline, a `--grep` that never ends | The protocol's binary form for any value with a newline; a caller's extra fields cannot restate a reserved key, which is silently dropped; a 60 s idle deadline on queries |
 | netns | Rule loss or injection in nftables | Strict field validators; a ruleset is rendered whole or not at all, into an exclusive temp file. `netns_apply_nftables_ruleset` applies any string it is handed, so render through the policy API |
 | Boot entries | Dangerous cmdline tokens, an entry that hides its cmdline | A denylist validator, which is a hygiene check and not a boundary. `bootloader_entry_boot_kind` says what an entry names to boot, and only for `linux` is `options` known to be the whole command line. Entry files and `/EFI/Linux` are read as well as `bootctl`, since the two disagree about what is an entry, and a file's boot keys win, since the file is what boots |
@@ -46,11 +46,11 @@ Please report security issues to **security@agnos.dev**.
 ## Design Principles
 
 - **Device access at the boundary.** Every module wraps a specific device or kernel interface, and policy lives in consumers. The exceptions are fixed: the firewall renderer always accepts `established,related` and loopback, and the update flow has a fixed staging directory.
-- **Memory.** Results stay in a bump heap for the life of the process, and small fixed buffers do too, so a long-lived poller grows. Large working buffers are scratch that goes back on Linux. Nothing large sits in static data.
+- **Memory.** Results stay in a bump heap for the life of the process, so a long-lived poller grows unless it passes the DRM queries an arena, or runs a call inside an allocation scope. Large working buffers are scratch that goes back on Linux. Nothing large sits in static data, and no module global points into the heap, since a caller's scope could take that memory back.
 - **Packed errors on hot paths** (`drm_syserr_pack`, zero allocation), heap errors on cold paths (`drm_syserr_new`, carries a diagnostic string).
 - **External sizes are capped or read whole.** A capture that does not fit is retried larger or refused, and is not cut short and treated as complete.
 - **Parsers reject before they dereference.** A bootloader list that cannot be complete is an `Err`, since an entry a caller cannot see is one it cannot validate. The udev, DRM, FUSE and journald lists skip what they cannot parse and stop at the caller's capacity, so a count equal to it may mean more.
-- **Module-prefixed functions** to keep the global namespace apart as consumers mix modules. `is_syscall_err`, `result_print_err` and `wrap_syscall` are the exceptions, and they do collide with sigil's.
+- **Module-prefixed functions** to keep the global namespace apart as consumers mix modules. `is_syscall_err`, `result_print_err` and `wrap_syscall` are the exceptions, and they do collide with sigil's: a program that uses both defines `AGNODRM_PREFIXED_ONLY`, which leaves them out. They go at 2.0.
 - **Fuzz harnesses in `fuzz/`** stress the main parsers with malformed input, on both arches, in CI. A harness models what the parser should return where it can, and reads input that ends against unmapped memory.
 - **A green suite is not proof.** Repairs to a parser or state machine are mutation-tested and put in front of an independent review.
 

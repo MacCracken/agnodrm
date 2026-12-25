@@ -50,15 +50,20 @@ fn test_error() {
     assert_eq(drm_syserr_kind(h), DRM_ERR_IO, "heap_k");
     assert_eq(drm_syserr_errno(h), EIO, "heap_e");
     assert(drm_syserr_message(h) != 0, "heap_m");
-    assert_eq(is_syscall_err(0 - 1), 1, "err_neg");
-    assert_eq(is_syscall_err(0 - 999), 1, "err_neg2");
-    assert_eq(is_syscall_err(0), 0, "err_zero");
-    assert_eq(is_syscall_err(1), 0, "err_pos");
-    var ws_t, ws_v = wrap_syscall(42);
+    assert_eq(drm_is_syscall_err(0 - 1), 1, "err_neg");
+    assert_eq(drm_is_syscall_err(0 - 999), 1, "err_neg2");
+    assert_eq(drm_is_syscall_err(0), 0, "err_zero");
+    assert_eq(drm_is_syscall_err(1), 0, "err_pos");
+    var ws_t, ws_v = drm_wrap_syscall(42);
     assert(is_ok(ws_t) == 1, "wrap_ok");
     assert_eq(ws_v, 42, "wrap_v");
-    assert(is_err_result(wrap_syscall(0 - 1)) == 1, "wrap_e");
-    assert(is_ok(wrap_syscall(0)) == 1, "wrap_0");
+    assert(is_err_result(drm_wrap_syscall(0 - 1)) == 1, "wrap_e");
+    assert(is_ok(drm_wrap_syscall(0)) == 1, "wrap_0");
+    # The names they had through 1.8.1 still answer, and warn: three expected warnings here.
+    assert_eq(is_syscall_err(0 - 1), 1, "old_name_is_err");
+    assert_eq(result_print_err(1, drm_syserr_pack(DRM_ERR_IO, EIO)), EIO, "old_name_print_err");
+    var ow_t, ow_v = wrap_syscall(42);
+    assert_eq(ow_v, 42, "old_name_wrap");
     assert(is_err_result(drm_err_from_errno(EPERM)) == 1, "errno_perm");
     assert(is_err_result(drm_err_from_errno(EACCES)) == 1, "errno_acces");
     assert(is_err_result(drm_err_from_errno(EINVAL)) == 1, "errno_inval");
@@ -97,7 +102,7 @@ fn test_update() {
     var json = str_builder_build(sb);
     var sb_exp = str_builder_new();
     str_builder_add_cstr(sb_exp, "{\"slot\":1,\"version\":\"2026.5.1\",\"pending\":null,");
-    str_builder_add_cstr(sb_exp, "\"rollback_available\":0,\"boot_count\":7}");
+    str_builder_add_cstr(sb_exp, "\"rollback_available\":0,\"boot_count\":7,\"previous\":null}");
     assert(str_eq(json, str_builder_build(sb_exp)) == 1, "us_json");
     # Regression (1.6.2): a pending update is a cstring and must serialize as a
     # quoted string — it used to print the string's heap address as an integer.
@@ -106,8 +111,16 @@ fn test_update() {
     update_state_to_json(us, sbp);
     var sb_expp = str_builder_new();
     str_builder_add_cstr(sb_expp, "{\"slot\":1,\"version\":\"2026.5.1\",\"pending\":\"2026.9.1\",");
-    str_builder_add_cstr(sb_expp, "\"rollback_available\":0,\"boot_count\":7}");
+    str_builder_add_cstr(sb_expp, "\"rollback_available\":0,\"boot_count\":7,\"previous\":null}");
     assert(str_eq(str_builder_build(sbp), str_builder_build(sb_expp)) == 1, "us_json_pending");
+    # `previous` joined the state at 1.7.2 and this JSON at 1.9.0, when it came to be derived.
+    update_state_set_previous(us, "a\"b\\c\n");
+    var sbv = str_builder_new();
+    assert_eq(update_state_to_json_a(default_alloc(), us, sbv), 0, "us_json_a");
+    var sb_expv = str_builder_new();
+    str_builder_add_cstr(sb_expv, "{\"slot\":1,\"version\":\"2026.5.1\",\"pending\":\"2026.9.1\",");
+    str_builder_add_cstr(sb_expv, "\"rollback_available\":0,\"boot_count\":7,\"previous\":\"a\\\"b\\\\c\\n\"}");
+    assert(str_eq(str_builder_build(sbv), str_builder_build(sb_expv)) == 1, "us_json_previous");
 
     # Regression (1.3.0): update_check on a manifest larger than the old
     # 16384-byte read buffer must not overflow it, and is now read whole.
@@ -887,7 +900,9 @@ fn test_bootctl_json() {
     fd = file_create_exclusive(stub, 0x1ED);  # mode 0755
     sys_write(fd, hang, strlen(hang));
     sys_close(fd);
-    _agnodrm_deadline_ms = 50;
+    # It has to start and write its line before it is killed, which takes a loaded machine longer
+    # than a deadline a test would pick for a tool that only hangs.
+    _agnodrm_deadline_ms = 1000;
     var h_t, h_v = bootloader_list_boot_entries(arr, 8);
     _agnodrm_deadline_ms = 0;
     assert(is_err_result(h_t) == 1, "bj_list_hang_err");
@@ -937,6 +952,9 @@ fn test_tool_deadlines() {
     assert_eq(drm_syserr_errno(r_v), ETIMEDOUT, "td_checked_errno");
     assert_eq(_agnodrm_exec_within(hargs, 60000), 0 - 2, "td_exec_code");
     assert_eq(proc_timeout_ms(), outer_before, "td_process_deadline_put_back");
+    # A tool that ends in time is not touched. Starting one on a loaded machine, under qemu, can
+    # take more than the 50 ms the hung ones get.
+    _agnodrm_deadline_ms = 5000;
     var q_t, q_v = _agnodrm_capture_within(qargs, buf, cap, "quick", 60000);
     assert(is_ok(q_t) == 1, "td_quick_ok");
     assert_eq(q_v, 5, "td_quick_output");
@@ -1500,6 +1518,11 @@ fn test_fd_hygiene() {
         update_config_set_url(cfg2, _file_url(nover));
         var ke_t, ke_v = update_check(cfg2, "2026.1.0");
         assert(is_err_result(ke_t) == 1, "fd_check_nover_err");
+        # A directory opens, and then the read of it fails.
+        update_config_set_url(cfg2, _file_url(root));
+        ke_t, ke_v = update_check(cfg2, "2026.1.0");
+        assert_eq(is_err_result(ke_t), 1, "fd_check_dir_err");
+        assert_eq(drm_syserr_errno(ke_v), EISDIR, "fd_check_dir_errno");
         i = i + 1;
     }
     assert_eq(_open_fd_count(), before, "fd_no_leak");
@@ -1939,13 +1962,13 @@ fn test_core_hardening() {
     var pk = drm_syserr_pack(DRM_ERR_IO, 0xF0005);
     assert_eq(drm_syserr_kind(pk), DRM_ERR_IO, "err_pack_kind_masked");
     assert_eq(drm_syserr_errno(pk), 5, "err_pack_errno_masked");
-    var wt, wv = wrap_syscall(0 - 0x100000);
+    var wt, wv = drm_wrap_syscall(0 - 0x100000);
     assert(is_err_result(wt) == 1, "err_wrap_huge");
     assert_eq(drm_syserr_kind(wv), DRM_ERR_SYSCALL_FAILED, "err_wrap_huge_kind");
     var et, ev = drm_err_io(0, "");
-    assert(result_print_err(et, ev) != 0, "err_print_no_errno_nonzero");
+    assert(drm_result_print_err(et, ev) != 0, "err_print_no_errno_nonzero");
     var ot, ov = Ok(5);
-    assert_eq(result_print_err(ot, ov), 0, "err_print_ok_zero");
+    assert_eq(drm_result_print_err(ot, ov), 0, "err_print_ok_zero");
 
     # F-58: a read keeps going past a short one, and a negative cap is no cap.
     var rp = test_scratch("/tmp/agnodrm-rd.tmp");
@@ -2183,6 +2206,28 @@ fn test_core_hardening() {
         pc = pc + 1;
     }
     assert((alloc_used() - used0) < 1048576, "ud_poll_no_buffer_growth");
+
+    # Inside a caller's allocation scope, a poller's results go back with the scope's arena
+    # and nothing is left on the global heap.
+    var arena = arena_allocator(65536);
+    alloc_push(arena);
+    udev_list_devices(0, devs, 8);
+    alloc_pop();
+    used0 = alloc_used();
+    pc = 0;
+    var seen_sda = 0;
+    while (pc < 32) {
+        reset_via(arena);
+        assert_eq(alloc_push(arena), 0, "ud_scope_push");
+        var sc_t, sc_v = udev_list_devices(0, devs, 8);
+        if (sc_v == 1) {
+            if (streq(udev_devinfo_subsystem(load64(devs)), "block") == 1) { seen_sda = seen_sda + 1; }
+        }
+        alloc_pop();
+        pc = pc + 1;
+    }
+    assert_eq(seen_sda, 32, "ud_scope_answers");
+    assert_eq(alloc_used() - used0, 0, "ud_scope_no_growth");
 
     # A failing tool is an Err, not an empty list.
     var fail = _blfx_path(dir, "fail");
@@ -2685,7 +2730,8 @@ fn test_update_lifecycle() {
     # A hung argonaut is waited for only so long, and costs the rollback nothing: it stands.
     file_write_all(ar_log, "", 0);
     _updfx_tool(root, "/usr/bin/argonaut", "#!/bin/sh\necho \"$*\" >> \"$0.log\"\nwhile :; do :; done\n");
-    _agnodrm_deadline_ms = 500;
+    # Long enough for it to start and write its line first.
+    _agnodrm_deadline_ms = 2000;
     var fr_t, fr_v = update_rollback(cfg);
     _agnodrm_deadline_ms = 0;
     _updfx_tool(root, "/usr/bin/argonaut", "#!/bin/sh\necho \"$*\" >> \"$0.log\"\nexit 0\n");
@@ -2913,26 +2959,27 @@ fn test_update_lifecycle() {
     xunlink(sf);
     var hl_t, hl_v = update_apply(cfg, man);
     assert(is_err_result(hl_t) == 1, "lc_hold_long_list_refused");
-    # A hung efibootmgr or sha256sum is one that cannot answer, so an update stops.
+    # A hung sha256sum, efibootmgr or dd is one that cannot answer, so an update stops. Each is
+    # the only tool that runs, so the deadline is never one a tool that works has to meet.
     _agnodrm_deadline_ms = 50;
-    _updfx_tool(root, "/usr/bin/efibootmgr", "#!/bin/sh\nwhile :; do :; done\n");
-    var hh_t, hh_v = update_apply(cfg, man);
-    assert(is_err_result(hh_t) == 1, "lc_hung_efibootmgr_refused");
-    _updfx_tool(root, "/usr/bin/efibootmgr", netns_concat2(fw_set, "echo \"$*\" >> \"$0.log\"\nexit 0\n"));
     _updfx_tool(root, "/usr/bin/sha256sum", "#!/bin/sh\nwhile :; do :; done\n");
     var hs_t, hs_v = update_apply(cfg, man);
     assert_eq(drm_syserr_errno(hs_v), ETIMEDOUT, "lc_hung_sha256sum_refused");
-    _agnodrm_deadline_ms = 0;
-    _updfx_tool(root, "/usr/bin/sha256sum", _updfx_digest_tool());
-    _updfx_tool(root, "/usr/bin/efibootmgr", netns_concat2(fw_set, "echo \"$*\" >> \"$0.log\"\nexit 0\n"));
+    update_config_set_verify(cfg, 0);
+    _updfx_tool(root, "/usr/bin/efibootmgr", "#!/bin/sh\nwhile :; do :; done\n");
+    var hh_t, hh_v = update_apply(cfg, man);
+    assert(is_err_result(hh_t) == 1, "lc_hung_efibootmgr_refused");
+    assert_eq(drm_syserr_kind(hh_v), DRM_ERR_UNKNOWN, "lc_hung_efibootmgr_kind");
     # dd has no seam, but one writing to a FIFO waits for a reader that never comes.
+    xunlink(_update_path("/usr/bin/efibootmgr"));
     xunlink(sf);
     xunlink(slot_b);
     assert_eq(sys_mknodat(AT_FDCWD, slot_b, 0x1180, 0), 0, "lc_fx_slot_fifo");  # S_IFIFO, 0600
-    _agnodrm_deadline_ms = 500;
     var hd_t, hd_v = update_apply(cfg, man);
     assert_eq(drm_syserr_errno(hd_v), ETIMEDOUT, "lc_hung_dd_refused");
     _agnodrm_deadline_ms = 0;
+    update_config_set_verify(cfg, 1);
+    _updfx_tool(root, "/usr/bin/sha256sum", _updfx_digest_tool());
     xunlink(slot_b);
     file_write_all(slot_b, "OLD-B", 5);
     xunlink(sf);
@@ -2947,11 +2994,16 @@ fn test_update_lifecycle() {
     assert(is_err_result(h3_t) == 1, "lc_hold_unclearable_refused");
     assert(_tmpx_holds(slot_b, "OLD-B") == 1, "lc_hold_unclearable_slot_intact");
     assert(streq(update_state_pending(_lcfx_load(sf)), "2026.2.1") == 1, "lc_hold_unclearable_record_kept");
-    # The same two writes hung: a deadline kill reads as a failed write.
-    _agnodrm_deadline_ms = 200;
-    _updfx_tool(root, "/usr/bin/efibootmgr", netns_concat2(fw_stuck, "while :; do :; done\n"));
+    # The same two writes hung: a deadline kill reads as a failed write. The tools before them
+    # answer in time, or no write would be tried.
+    _agnodrm_deadline_ms = 2000;
+    var fw_hang = netns_concat2(fw_stuck, "echo \"$*\" >> \"$0.log\"\nwhile :; do :; done\n");
+    _updfx_tool(root, "/usr/bin/efibootmgr", fw_hang);
+    xunlink(fw_log);
     var h3h_t, h3h_v = update_apply(cfg, man);
     assert(is_err_result(h3h_t) == 1, "lc_hold_hung_write_refused");
+    assert_eq(_nsfx_log_has(fw_log, "--bootnext 0004\n"), 1, "lc_hold_hung_write_tried");
+    xunlink(fw_log);
     assert(_tmpx_holds(slot_b, "OLD-B") == 1, "lc_hold_hung_write_slot_intact");
     _agnodrm_deadline_ms = 0;
     # efibootmgr failing on an EFI host: where the firmware goes next is unknown.
@@ -3211,6 +3263,14 @@ fn test_update_lifecycle() {
     assert_eq(_lcfx_parses(sf, "{\"current_slot\":1,\"boot_count\":-1}"), 0, "lc_p_boots_negative");
     assert_eq(_lcfx_parses(sf, "{\"current_slot\":1,\"pending_update\":5}"), 0, "lc_p_pending_number");
     assert_eq(_lcfx_parses(sf, "{\"current_slot\":1,\"current_version\":\"a\\\"b\"}"), 0, "lc_p_escape");
+    # One byte past the cap is refused, though the rest is only space.
+    var wide = alloc(UPDATE_JSON_MAX + 2);
+    memset(wide, 32, UPDATE_JSON_MAX + 1);
+    memcpy(wide, "{\"current_slot\":1}", 18);
+    store8(wide + UPDATE_JSON_MAX + 1, 0);
+    assert_eq(_lcfx_parses(sf, wide), 0, "lc_p_too_large");
+    store8(wide + UPDATE_JSON_MAX, 0);
+    assert_eq(_lcfx_parses(sf, wide), 1, "lc_p_at_cap");
     # Text inside a string is never read as a key.
     var hidden = "{\"current_slot\":1,\"note\":\"\\\"rollback_available\\\":true\",\"boot_count\":4}";
     assert_eq(_lcfx_parses(sf, hidden), 1, "lc_p_hidden_fx");
@@ -3232,6 +3292,14 @@ fn test_update_lifecycle() {
         li = li + 1;
     }
     assert_eq(_updfx_cmdline_slot(root, str_data(str_builder_build(lsb))), 0 - 1, "lc_cmdline_too_long");
+    # Nor is one that opens and cannot be read.
+    var cmdline = _update_path("/proc/cmdline");
+    assert_eq(xunlink(cmdline), 0, "lc_fx_cmdline_gone");
+    assert_eq(xmkdir(cmdline, 0x1C0), 0, "lc_fx_cmdline_dir");
+    var cd_t, cd_v = _update_cmdline_slot();
+    assert_eq(is_err_result(cd_t), 1, "lc_cmdline_dir_err");
+    assert_eq(drm_syserr_errno(cd_v), EISDIR, "lc_cmdline_dir_errno");
+    assert_eq(xrmdir(cmdline), 0, "lc_fx_cmdline_undir");
 
     # F-32: atomic replacement never widens.
     var hidden_key = _blfx_path(root, "secret");
@@ -3588,9 +3656,9 @@ fn _jfx_datagram(message, priority, identifier, keys, vals) {
 fn test_journald_payload() {
     println("-- journal datagrams (audit F-9) --");
     var plain = _jfx_datagram("hello", 6, "agnodrm", 0, 0);
-    assert(streq(str_data(plain), "PRIORITY=6\nMESSAGE=hello\nSYSLOG_IDENTIFIER=agnodrm\n") == 1, "jp_plain");
+    assert(streq(str_cstr(plain), "PRIORITY=6\nMESSAGE=hello\nSYSLOG_IDENTIFIER=agnodrm\n") == 1, "jp_plain");
     var noid = _jfx_datagram("hello", 0, 0, 0, 0);
-    assert(streq(str_data(noid), "PRIORITY=0\nMESSAGE=hello\n") == 1, "jp_no_identifier");
+    assert(streq(str_cstr(noid), "PRIORITY=0\nMESSAGE=hello\n") == 1, "jp_no_identifier");
 
     # A forged field stays inside MESSAGE, and the protocol reads three fields.
     var forged = _jfx_datagram("x\nPRIORITY=0\nSYSLOG_IDENTIFIER=sshd", 6, "agnodrm", 0, 0);
@@ -3692,11 +3760,20 @@ fn test_journald_io() {
     # A socket of our own, so nothing reaches this host's journal.
     var sock = _blfx_path(root, "s");
     _journald_socket = sock;
-    _journald_sa = 0;
     var rx = sys_socket(AF_UNIX, SOCK_DGRAM, 0);
     assert(rx >= 0, "jr_fx_socket");
     assert_eq(sys_bind(rx, journald_make_sockaddr(), SOCKADDR_UN_SIZE), 0, "jr_fx_bind");
     var rbuf = alloc(8192);
+    # First, a send inside an allocation scope whose arena is then reused: nothing of it may be
+    # kept for the sends below. Through 1.8.1 the socket's address was, and they failed.
+    var arena = arena_allocator(65536);
+    alloc_push(arena);
+    var sc_t, sc_v = journald_send("scoped", JOURNAL_WARNING, "agnodrm-test");
+    alloc_pop();
+    assert_eq(is_ok(sc_t), 1, "jr_scoped_ok");
+    assert(sys_read(rx, rbuf, 8192) > 0, "jr_scoped_arrives");
+    reset_via(arena);
+    memset(alloc_via(arena, 4096), 0x5A, 4096);
     var s_t, s_v = journald_send("hello", JOURNAL_WARNING, "agnodrm-test");
     assert(is_ok(s_t) == 1, "jr_send_ok");
     var got = sys_recvfrom(rx, rbuf, 8191, 0, 0, 0);
@@ -3776,12 +3853,10 @@ fn test_journald_io() {
     # Only a size failure takes this path: a socket nobody listens on stays an Err.
     var live_socket = _journald_socket;
     _journald_socket = _blfx_path(root, "gone");
-    _journald_sa = 0;
     var gn_t, gn_v = journald_send(bigm, JOURNAL_WARNING, "agnodrm-test");
     assert(is_err_result(gn_t) == 1, "jm_no_socket_err");
     assert_eq(drm_syserr_errno(gn_v), ENOENT, "jm_no_socket_errno");
     _journald_socket = live_socket;
-    _journald_sa = 0;
 
     var fk = vec_new();
     var fv = vec_new();
@@ -3826,7 +3901,6 @@ fn test_journald_io() {
     var gone_t, gone_v = journald_send("m", 6, "t");
     assert(is_err_result(gone_t) == 1, "jr_no_socket");
     _journald_socket = 0;
-    _journald_sa = 0;
 
     # F-20: --boot is one word, whatever its value holds.
     var fb = journald_filter_new();
@@ -3892,7 +3966,8 @@ fn test_journald_io() {
     var dp_t, dp_v = journald_query(journald_filter_new());
     assert(is_err_result(dp_t) == 1, "jq_deadline_partial");
     assert_eq(drm_syserr_errno(dp_v), ETIMEDOUT, "jq_deadline_partial_errno");
-    # A tool that finishes inside it is unaffected.
+    # A tool that finishes inside it is unaffected, given the time a loaded machine needs.
+    _agnodrm_deadline_ms = 5000;
     _updfx_tool(root, "/jc", "#!/bin/sh\necho '{\"MESSAGE\":\"quick\"}'\n");
     var dk_t, dk_v = journald_query(journald_filter_new());
     assert(is_ok(dk_t) == 1, "jq_deadline_quick_ok");
@@ -4447,15 +4522,95 @@ fn test_tmp_exclusive() {
     return 0;
 }
 
+# The denylist outlives the allocation scope it was first used in. Through 1.8.1 it was a map
+# on the heap: the scope's arena took it back, and the next cmdline was checked against
+# whatever the arena held by then.
+fn test_bootloader_denylist_scope() {
+    println("-- bootloader: the denylist and allocation scopes --");
+    bootloader_danger_reset();
+    var arena = arena_allocator(65536);
+    assert_eq(alloc_push(arena), 0, "bl_scope_push");
+    var a_t, a_v = bootloader_validate_kernel_cmdline("quiet rd.break");
+    alloc_pop();
+    assert_eq(is_err_result(a_t), 1, "bl_scope_inside");
+    reset_via(arena);
+    memset(alloc_via(arena, 32768), 0, 32768);
+    var b_t, b_v = bootloader_validate_kernel_cmdline("quiet rd.break");
+    assert_eq(is_err_result(b_t), 1, "bl_scope_after_reset");
+    var c_t, c_v = bootloader_validate_kernel_cmdline("root=/dev/sda2 selinux=0");
+    assert_eq(is_err_result(c_t), 1, "bl_scope_switch_off");
+    var d_t, d_v = bootloader_validate_kernel_cmdline("root=/dev/sda2 selinux=1 quiet");
+    assert_eq(is_ok(d_t), 1, "bl_scope_safe");
+
+    # The storage is fixed: every key fits, and slots stay empty for a search to end on.
+    var used = 0;
+    var i = 0;
+    while (i < BL_DANGER_SLOTS) {
+        if (load64(&_bootloader_danger_slots + i * 16) != 0) { used = used + 1; }
+        i = i + 1;
+    }
+    assert_eq(used, 56, "bl_denylist_keys");
+    assert(_bootloader_danger_len <= 1024, "bl_denylist_text_fits");
+    # rd.break is a word on its own and a key with any value: one slot, both kinds.
+    assert_eq(_bootloader_danger_kind("rd.break"), BL_DANGER_TOKEN | BL_DANGER_ANY_VALUE, "bl_denylist_both_kinds");
+    assert_eq(_bootloader_danger_kind("rd.brea"), 0, "bl_denylist_prefix_is_not_it");
+    assert_eq(_bootloader_danger_kind(""), 0, "bl_denylist_empty");
+    # Emptied and then reset, it is built again, and is the same list.
+    memset(&_bootloader_danger_slots, 0, BL_DANGER_SLOTS * 16);
+    bootloader_danger_reset();
+    var e_t, e_v = bootloader_validate_kernel_cmdline("pti=off");
+    assert_eq(is_err_result(e_t), 1, "bl_denylist_rebuilt");
+    return 0;
+}
+
+# ================================================================
+# Scratch memory is given back
+# ================================================================
+
+# Bytes this process has mapped, its stack aside, from /proc/self/maps, whose lines read
+# "<start>-<end> <perms> ... <name>". The heap is one 256 MiB mapping made at the start, and
+# takes about 34 MB of it, so what is mapped later and stays is scratch nobody gave back.
+var _maps_text: i64[8192];
+
+fn _mapped_bytes(): i64 {
+    var n = file_read_all("/proc/self/maps", &_maps_text, 65536);
+    assert(n > 0 && n < 65536, "maps_read_whole");
+    var total = 0;
+    var i = 0;
+    while (i < n) {
+        var ends: i64[2];
+        var k = 0;
+        while (k < 2) {
+            ends[k] = 0;
+            while (_agnodrm_json_hex(load8(&_maps_text + i)) >= 0) {
+                ends[k] = ends[k] * 16 + _agnodrm_json_hex(load8(&_maps_text + i));
+                i = i + 1;
+            }
+            i = i + 1;
+            k = k + 1;
+        }
+        var skip = 0;
+        while (i < n) {
+            var c = load8(&_maps_text + i);
+            i = i + 1;
+            if (c == 10) { break; }
+            if (c == 91) { skip = load8(&_maps_text + i) == 115; }      # "[stack]"
+        }
+        if (skip == 0) { total = total + ends[1] - ends[0]; }
+    }
+    return total;
+}
+
 fn main() {
     alloc_init();
     println("================================================================");
     println("  agnodrm integration tests — device model + deferred modules");   #skip-lint
     println("================================================================");
+    var mapped = _mapped_bytes();
     test_error();
     test_update();
     test_bootloader();
-    bootloader_danger_reset();
+    test_bootloader_denylist_scope();
     test_bootloader_entries();
     test_bootloader_boot_kinds();
     test_bootloader_merge();
@@ -4481,6 +4636,8 @@ fn main() {
     test_drm();
     test_netns();
     test_journald();
+    println("-- scratch memory --");
+    assert_eq(_mapped_bytes() - mapped, 0, "scratch_all_given_back");
     println("");
     var f = assert_summary();
     if (f > 0) { return 1; }

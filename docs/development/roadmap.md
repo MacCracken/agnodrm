@@ -21,7 +21,7 @@ Agnodrm owns **device access** — udev enumeration + DRM/KMS — on a small
 error/util support layer, plus a deferred Linux-eccentric group (journald /
 netns / bootloader / update / fuse) parked post-v1. It does NOT own:
 - **GPU detection / compute** → ai-hwaccel + mabda (meant to consume agnodrm[udev,drm])
-- **Rendering pipeline** → soorat (meant to consume agnodrm[drm])
+- **Rendering pipeline** → soorat (consumes agnodrm[drm])
 - **Firewall rules** → nein (meant to consume agnodrm[netns])
 - **Trust / security / firmware / syscall / logging** — moved out at 1.4.4 to
   sigil / kavach / aegis / cyrius / sakshi (see the decomposition plan).
@@ -31,10 +31,10 @@ netns / bootloader / update / fuse) parked post-v1. It does NOT own:
 Every open item is here, so there is one list to keep honest. **S** fits in a sitting. **M** needs its own tests and fuzz.
 **L** needs a decision first. The order can change; an item should not vanish without a note.
 
-Two facts from the 1.7.3 review set that order:
+Two facts set that order:
 
-- **Nothing calls this library yet.** No repo in the workspace calls any of the 329 public fns. ai-hwaccel, mabda, soorat
-  and nein are the intended consumers, and none is wired.
+- **One consumer calls this library: soorat,** which takes the core bundle for its `drm` profile. ai-hwaccel, mabda, yukti, nein,
+  argonaut and ark are still only intended ones, and nothing calls the deferred group.
 - **The A/B flow has no boot stack.** No repo outside this one reads `next-slot`, emits `agnos.slot=`, creates the
   `AGNOS-A` / `AGNOS-B` boot entries or calls `efibootmgr`, and `update_apply` refuses without `agnos.slot=`. The flow is
   tested against a model of a design, not against anything that boots.
@@ -87,13 +87,32 @@ Work this repo could do and prove alone. All additive; no consumer has to move.
       so a small move in one row is still not a finding.
 - [x] **`JSON` helpers shared.** The third reader was the point to move `update`'s and `journald`'s into `util`.
 
-Nothing local is left in 1.8.x. What comes next needs a decision, or another repo.
+Nothing local was left in 1.8.x.
 
-### 1.9.x — Give the A/B flow a boot stack
+### 1.9.0 — What the first consumer asked for ✅
+
+soorat's port filed four requests against 1.8.1, and cyrius 6.7.19 to 6.7.24 cleared a fifth item.
+
+- [x] **Connectors, modes and render nodes:** `drm_list_connectors` and `drm_list_render_nodes`, read only.
+- [x] **Memory a caller can bound:** an `_a` form of every DRM query, and nothing kept in a module global that a caller's
+      allocation scope could take back. The boot denylist and the journal's address both were.
+- [x] **Windows and macOS:** both bundles build for Windows, and on both systems what needs Linux answers as on agnos. See
+      [`002-platform-matrix.md`](../architecture/002-platform-matrix.md) for what is run and what is only built.
+- [x] **A way to hold sigil too:** prefixed names for the three that collide, and `AGNODRM_PREFIXED_ONLY`. The old names go at 2.0.
+- [x] **`#derive(Serialize)` for cstring fields.** cyrius 6.7.23 has the field type and a writer-only form, so
+      `drm_verinfo` and `update_state` derive theirs. See
+      [`issues/archive/2026-05-09-cyrius-derive-serialize-cstring.md`](issues/archive/2026-05-09-cyrius-derive-serialize-cstring.md).
+- [x] **`consumer-integration.yml` for a consumer that exists.** It runs soorat's DRM test on this repo's core bundle, by hand
+      until a run on GitHub has gone green.
+
+What comes next needs a decision, or another repo.
+
+### 1.10.x — Give the A/B flow a boot stack
 
 Cross-repo, and the order matters: nothing past the first item can land until it is decided.
 
-- [ ] **Decide what reads the marker.** argonaut, gnoboot or the loader, as an ADR. **L**
+- [ ] **Decide what reads the marker.** argonaut, gnoboot or the loader, as an ADR. gnoboot 0.10.0 and agnos 1.57.20 have since
+      shipped their own answer for agnos, a trial kernel by rename (gnoboot's ADR 0002), so the ADR has to say how the two meet. **L**
 - [ ] **`BootOrder`.** Nothing updates it, so a slot stays selected past its one `BootNext` only if the reader sees to it.
       The ADR above answers this. **S**
 - [ ] **Emit `agnos.slot=` from the boot entries,** and create the `AGNOS-A` / `AGNOS-B` entries `update_switch_slot`
@@ -106,14 +125,14 @@ Cross-repo, and the order matters: nothing past the first item can land until it
 - [ ] **Run it for real, once.** Real `bootctl`, `efibootmgr`, a block device, a booted systemd-boot and a real power
       cut. None of them has ever touched this code. **L**
 
-### 1.10.x — Authenticated updates
+### 1.11.x — Authenticated updates
 
 `update_apply` compares a sha256 against an unsigned manifest, so it catches a corrupt image and not a forged one. Nothing
-here is worth doing until 1.9.x can boot the result.
+here is worth doing until 1.10.x can boot the result.
 
 - [ ] **Decide how a signature gets checked,** as an ADR. The stdlib's `sigil` leaf has `ed25519_verify` and `sha256`, down to
-      the floor, but it is 1.37 MB against a 60 KB bundle. The other choices are sigil as a tool, or a verifier the caller
-      supplies. **L**
+      the floor, but it is 1.8 MB of source against 307 KB for the full bundle, the one that carries `update`. The other choices
+      are sigil as a tool, or a verifier the caller supplies. **L**
 - [ ] **Authenticate updates,** with the signature check that decides. **M**
 - [ ] **Read a manifest's file list.** `update_check` reads only `version`, so its manifest has no files and `update_apply`
       refuses it, and the hash that gets checked is whatever `update_file_new` was given. **M**
@@ -127,17 +146,11 @@ here is worth doing until 1.9.x can boot the result.
 
 No date. Each moves up the moment its blocker clears.
 
-- [ ] **Wire a real consumer.** ai-hwaccel, mabda, soorat or nein, on their side. The roadmap above assumes one arrives;
-      see the V2.0 decision below if none does.
-- [ ] **Bring `consumer-integration.yml` back.** Paused with `if: false` since 2026-06-19. It builds five bundle profiles, four
-      of which no longer exist, and names kybernet and libro, neither of which depends on agnodrm. Reconceive it once a real
-      consumer exists.
+- [ ] **A consumer for the deferred group.** soorat takes only the core. See the V2.0 decision below if none arrives.
+- [ ] **A nightly `consumer-integration.yml`.** One run by hand on GitHub first, then the schedule.
 - [ ] **`state.md` release hook** (was V1.4.0). Auto-bump version, sizes and counts. The hook lives in agnosticos tooling.
       Its CI half shipped at 1.7.3.
-- [ ] **`#derive(Serialize)` for cstring fields.** Re-verified at 6.7.18: it prints the heap address. `update_state` and
-      `drm_verinfo` keep their hand-rolled serializers. See
-      [`issues/2026-05-09-cyrius-derive-serialize-cstring.md`](issues/2026-05-09-cyrius-derive-serialize-cstring.md).
-- [ ] **macOS and Windows.** Revisit when a consumer needs them.
+- [ ] **Run the macOS builds.** They are only compiled. Needs a macOS host.
 
 ### V2.0 backlog
 
@@ -161,6 +174,11 @@ CHANGELOG with a migration note, and the snapshot bumps at the 2.0.0 tag. Remova
 - [ ] **`netns_truncate_veth`** — two long names with the same start come out the same. *Migration:* none needed; the
       library names veths itself.
 
+- [ ] **`is_syscall_err`, `result_print_err` and `wrap_syscall`** — sigil has all three, so a program with both libraries runs one
+      set for every caller. *Migration:* `drm_is_syscall_err`, `drm_result_print_err` and `drm_wrap_syscall`, the same functions.
+      Defining `AGNODRM_PREFIXED_ONLY` leaves the old names out today. See
+      [`issues/2026-11-15-syscall-result-helpers-collide-with-sigil.md`](issues/2026-11-15-syscall-result-helpers-collide-with-sigil.md).
+
 **Change the contract:**
 
 - [ ] **Allowlist-based kernel-cmdline validation** (audit F-1, 1.5.3). `bootloader_validate_kernel_cmdline` can only ever
@@ -171,7 +189,6 @@ CHANGELOG with a migration note, and the snapshot bumps at the 2.0.0 tag. Remova
       them. Implement them or remove them.
 - [ ] **Lists that can be cut.** `bootloader` refuses a list it cannot complete, while the udev, DRM, FUSE and journald lists
       skip what they cannot parse and stop at the caller's capacity. They should say so.
-- [ ] **Prefix the last three:** `is_syscall_err`, `result_print_err` and `wrap_syscall`, which collide with sigil's.
 - [ ] **Sweep `src/util.cyr`** for consolidation that would be API-breaking, and fold it in the same major.
 
 Obsolete, for the record: `agnosys_checked_syscall` left with `src/syscall.cyr` at 1.4.4, and the unused `label` parameter
@@ -425,7 +442,7 @@ filing). agnosys-side migration:
 certpin flows through cstring pointers across struct boundaries,
 which doesn't fit cyrius's array-only `secret var` contract.
 Revisit if/when `secret var` gains a pointer-form or a separate
-`secret_str` annotation.
+`secret_str` annotation. (Neither existed at cyrius 6.7.24, and certpin left this repo at 1.4.4.)
 
 #### V1.1.4 — `ct_eq_bytes_lens` one-liner + `sys_stat` x86 fix ✅ SHIPPED 2026-05-06
 
@@ -510,7 +527,9 @@ is NOT yet shipped in cyrius (per vidya `tagged_unions_v58x`:
 "That's a future slot"). When it lands, agnosys's
 `if (is_err_result(res) == 1) { return res; } var v = payload(res);`
 chains become candidates for the cleaner `match` form. Until
-then the if/payload chain stays as the canonical idiom.
+then the if/payload chain stays as the canonical idiom. (At cyrius
+6.7.24 an arm binds a payload on an `enum : union` and is refused on
+a Result, so this still stands.)
 
 **Rationale:** the lib/tagged.cyr API still works but is the pre-5.8.21 hand-rolled pattern. First-class sum types compile to byte-identical layout for arity-1, and exhaustive-match (V1.1.5) becomes load-bearing once Result is a real enum.
 
@@ -539,7 +558,9 @@ and 195) **deferred** — per vidya `multi_width_types`, stack
 locals use 8-byte slots regardless of declared width, so
 `var attr: T;` doesn't preserve kernel ABI on the stack. The
 existing `var buf[N]; store32(&buf+N, ...);` pattern stays
-correct for those sites.
+correct for those sites. (Since cyrius 6.7.10 a local struct is
+packed too. Those sites left at 1.4.4; the connector queries of
+1.9.0 are written with typed local structs.)
 
 **Discovery worth recording (in CHANGELOG `[1.1.8]`):**
 1. `#derive(accessors)` lays typed fields out at i64 slots, NOT
@@ -734,7 +755,7 @@ reads 2 ns and `from_errno_eperm` 9 ns, against 59 and 65 ns at 1.4.1.
 
 Two capabilities in `src/update.cyr` are deliberately unimplemented. Both were carried as bare in-code notes until the
 1.5.3 P(-1) sweep, and are recorded here so the code can cite a tracked entry (cyrlint requires every deferral to
-cross-reference a CHANGELOG / roadmap / issue entry). Both have moved to the [Forward plan](#forward-plan), under 1.10.x.
+cross-reference a CHANGELOG / roadmap / issue entry). Both have moved to the [Forward plan](#forward-plan), under 1.11.x.
 
 - **Manifest digest verification.** Partly done at 1.7.2: `update_apply` checks the image against the manifest's sha256,
   through `sha256sum`. `update_verify_manifest` still checks structure only, and neither is an authenticity check.
@@ -830,7 +851,7 @@ Moved to the [V2.0 backlog](#v20-backlog) in the Forward plan.
 
 ## Consumer Map (durable)
 
-Volatile per-consumer status lives in [`state.md`](state.md). This is who each module is meant for. Nothing is wired yet:
+Volatile per-consumer status lives in [`state.md`](state.md). This is who each module is meant for. Only soorat is wired:
 see the [Forward plan](#forward-plan). The table before 1.7.3 listed the modules that left at 1.4.4, and their consumers
 are in the decomposition plan.
 
@@ -838,7 +859,7 @@ are in the decomposition plan.
 |----------|---------------|
 | ai-hwaccel, mabda | udev, drm |
 | yukti | udev |
-| soorat | drm |
+| soorat | drm (wired) |
 | nein | netns |
 | argonaut | journald, bootloader |
 | ark | fuse, update |

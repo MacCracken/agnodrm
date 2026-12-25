@@ -58,7 +58,7 @@ extract_syscalls() {
 }
 
 extract_sys_calls() {
-    grep -ohE '\bsys_[a-z_]+\(' "$1" \
+    grep -ohE '\bsys_[a-z0-9_]+\(' "$1" \
         | sed 's|($||' \
         | sort -u
 }

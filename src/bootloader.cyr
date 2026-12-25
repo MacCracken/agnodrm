@@ -6,7 +6,7 @@
 # validates kernel command-line parameters.
 #
 # Requires: src/error.cyr, src/util.cyr, lib/syscalls.cyr, lib/process.cyr,
-# lib/hashmap.cyr, lib/fs.cyr, lib/io.cyr
+# lib/fs.cyr, lib/io.cyr
 
 # Included directly (as drm.cyr does) for the per-target O_* symbols
 # bootloader_detect opens with; include-once, so includers pay nothing.
@@ -175,10 +175,10 @@ fn _bootloader_probe(path, want_dir): i64 {
 # place an ESP is mounted, the roots the entry fallback reads, then either GRUB layout.
 # Returns Result: Ok(BootloaderType constant).
 fn bootloader_detect(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return Ok(BOOT_UNKNOWN);     # agnos boots via gnoboot, not GRUB/systemd-boot
+    #ifndef CYRIUS_TARGET_LINUX
+    return Ok(BOOT_UNKNOWN);     # neither loader is looked for off Linux; agnos boots via gnoboot
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (_bootloader_probe("/boot/efi/EFI/systemd", 1) == 1) { return Ok(BOOT_SYSTEMD_BOOT); }
     if (_bootloader_probe("/efi/EFI/systemd", 1) == 1) { return Ok(BOOT_SYSTEMD_BOOT); }
     if (_bootloader_probe("/boot/EFI/systemd", 1) == 1) { return Ok(BOOT_SYSTEMD_BOOT); }
@@ -575,10 +575,10 @@ fn _bootloader_merge_files(result_arr, max_entries, count): i64 {
 # could be read, so "no source" no longer reads as "no entries", or Err when the
 # entries cannot all be returned: more than max_entries, or a file over the cap.
 fn bootloader_list_boot_entries(result_arr, max_entries): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return Ok(0);               # agnos boots via gnoboot; no systemd-boot entries
+    #ifndef CYRIUS_TARGET_LINUX
+    return Ok(0);               # no bootctl off Linux; agnos boots via gnoboot
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (_agnodrm_out_ok(result_arr, max_entries) != 1) {
         return drm_err_invalid_argument("result array is null or max_entries is negative");
     }
@@ -704,12 +704,12 @@ fn _bootloader_scan_err(n): i64 {
 # 1 if two paths are one directory, by device and inode. st_dev is at +0 and st_ino at +8
 # on x86_64 and aarch64 alike; the stdlib names neither.
 fn _bootloader_same_dir(a, b): i64 {
-    var sa = alloc(STAT_BUFSZ);
-    var sb = alloc(STAT_BUFSZ);
-    if (xstat(a, sa) != 0) { return 0; }
-    if (xstat(b, sb) != 0) { return 0; }
-    if (load64(sa) != load64(sb)) { return 0; }
-    return load64(sa + 8) == load64(sb + 8);
+    var sa[STAT_BUFSZ];
+    var sb[STAT_BUFSZ];
+    if (xstat(a, &sa) != 0) { return 0; }
+    if (xstat(b, &sb) != 0) { return 0; }
+    if (load64(&sa) != load64(&sb)) { return 0; }
+    return load64(&sa + 8) == load64(&sb + 8);
 }
 
 # 1 if the `nlen` bytes at `nd` end in ".conf" in any case, as systemd-boot matches it.
@@ -772,9 +772,10 @@ fn _bootloader_name_cmp(a, b): i64 {
 # file and cannot be read is not one to leave out. xstat follows symlinks, so a link to a regular file counts; a FIFO,
 # device node, socket or directory does not. STAT_MODE is the per-target st_mode offset
 # (24 on x86_64, 16 on aarch64, 0 on agnos) — never a hardcoded offset. S_IFMT 0xF000,
-# S_IFREG 0x8000.
+# S_IFREG 0x8000. On Windows the stdlib has no stat and xstat always fails, so every name
+# there is a -1.
 fn _bootloader_is_regular(path): i64 {
-    var st[144];
+    var st[STAT_BUFSZ];
     var ret = xstat(path, &st);
     if (ret == 0 - ENOENT) { return 0; }
     if (ret == 0 - ENOTDIR) { return 0; }
@@ -1040,6 +1041,7 @@ fn _bootloader_scan_entries_dir(dir, result_arr, max_entries, count): i64 {
 # Err when `dir` is not a readable directory, an argument is invalid, or the entries
 # cannot all be returned: a file over 64 KiB (BOOTLOADER_ENTRY_FILE_MAX) or unreadable,
 # or more entries than max_entries. The bootloader would boot what a short list leaves out.
+# On Windows a directory with a .conf in it is an Err: see _bootloader_is_regular.
 fn bootloader_list_loader_entries(dir, result_arr, max_entries): i64 {
     if (dir == 0) { return drm_err_invalid_argument("loader entries dir is null"); }
     if (_agnodrm_out_ok(result_arr, max_entries) != 1) {
@@ -1496,7 +1498,7 @@ fn bootloader_is_dangerous_token(text, textlen, token): i64 {
     return 0;
 }
 
-# What a danger-map key means: the whole token matches; the key part names a switch
+# What a denylist key means: the whole token matches; the key part names a switch
 # whose value turns a protection off; the key part is dangerous with any value; the token
 # matches only standing alone, for a word as common as "1".
 enum BootloaderDanger {
@@ -1506,9 +1508,47 @@ enum BootloaderDanger {
     BL_DANGER_BARE = 8;
 }
 
-var _bootloader_danger_map = 0;
+# The denylist, hashed: 128 slots of a key's address and its kinds, and the keys' own text in
+# normal form. Static, not a map: a heap block kept in a global goes back with the allocation
+# scope it was built in, and every later cmdline would be checked against freed memory.
+enum BootloaderDangerSize {
+    BL_DANGER_SLOTS = 128;      # a power of two, about twice the keys
+}
+var _bootloader_danger_slots: i64[256];
+var _bootloader_danger_text: i64[128];
+var _bootloader_danger_len = 0;
+var _bootloader_danger_ready = 0;
 
-fn bootloader_danger_reset(): i64 { _bootloader_danger_map = 0; return 0; }
+# Forget the denylist; the next check builds it again.
+fn bootloader_danger_reset(): i64 { _bootloader_danger_ready = 0; return 0; }
+
+# The slot holding `key`, or the empty one it belongs in. FNV-1a, then the next free slot. The
+# keys are fixed and leave slots empty, so a search always ends.
+fn _bootloader_danger_slot(key): i64 {
+    var h = 0xCBF29CE484222325;
+    var i = 0;
+    var c = load8(key);
+    while (c != 0) {
+        h = (h ^ c) * 0x100000001B3;
+        i = i + 1;
+        c = load8(key + i);
+    }
+    h = h ^ (h >> 32);
+    while (1 == 1) {
+        var slot = &_bootloader_danger_slots + (h & (BL_DANGER_SLOTS - 1)) * 16;
+        var at = load64(slot);
+        if (at == 0) { return slot; }
+        if (streq(at, key) == 1) { return slot; }
+        h = h + 1;
+    }
+    return 0;
+}
+
+# The BL_DANGER_* kinds of the normalised `key`, 0 if it is not on the list: an empty slot
+# holds no kinds.
+fn _bootloader_danger_kind(key): i64 {
+    return load64(_bootloader_danger_slot(key) + 8);
+}
 
 # Copy `n` bytes at `src` to `out` the way the kernel reads a parameter: quotes go
 # (next_arg strips them), and before the first '=' a '-' is a '_' (parameq folds them,
@@ -1537,16 +1577,21 @@ fn _bootloader_norm_token(src, n, out): i64 {
 
 # Add `key` in its normal form, so an entry is spelled here as people spell it.
 fn _bootloader_danger_add(key, kind): i64 {
-    var n = strlen(key);
-    var norm = alloc(n + 1);
-    _bootloader_norm_token(key, n, norm);
-    map_set(_bootloader_danger_map, norm, map_get(_bootloader_danger_map, norm) | kind);
+    var norm = &_bootloader_danger_text + _bootloader_danger_len;
+    var n = _bootloader_norm_token(key, strlen(key), norm);
+    var slot = _bootloader_danger_slot(norm);
+    if (load64(slot) == 0) {
+        store64(slot, norm);
+        _bootloader_danger_len = _bootloader_danger_len + n + 1;
+    }
+    store64(slot + 8, load64(slot + 8) | kind);
     return 0;
 }
 
 fn _bootloader_danger_init(): i64 {
-    if (_bootloader_danger_map != 0) { return 0; }
-    _bootloader_danger_map = map_new();
+    if (_bootloader_danger_ready == 1) { return 0; }
+    memset(&_bootloader_danger_slots, 0, BL_DANGER_SLOTS * 16);
+    _bootloader_danger_len = 0;
     var m = BL_DANGER_TOKEN;
     # Single-user / shell-escape patterns. An init= shell is matched by file name in any
     # directory; see _bootloader_init_is_shell.
@@ -1624,6 +1669,7 @@ fn _bootloader_danger_init(): i64 {
     _bootloader_danger_add("rdinit", m);
     _bootloader_danger_add("rd.break", m);
     _bootloader_danger_add("systemd.run", m);
+    _bootloader_danger_ready = 1;
     return 0;
 }
 
@@ -1670,7 +1716,7 @@ fn _bootloader_init_is_shell(val, n): i64 {
 # 1 if the normalised, NUL-terminated token at `tok` is dangerous. `bare` is 1 unless the
 # word sat inside a quoted value.
 fn _bootloader_token_danger(tok, tlen, bare): i64 {
-    var whole = map_get(_bootloader_danger_map, tok);
+    var whole = _bootloader_danger_kind(tok);
     if ((whole & BL_DANGER_TOKEN) != 0) { return 1; }
     if ((whole & BL_DANGER_BARE) != 0) { return bare; }
     var eq = 0;
@@ -1686,7 +1732,7 @@ fn _bootloader_token_danger(tok, tlen, bare): i64 {
         if (memeq(tok, "init", 4) == 1) { return _bootloader_init_is_shell(val, vlen); }
     }
     store8(tok + eq, 0);
-    var kind = map_get(_bootloader_danger_map, tok);
+    var kind = _bootloader_danger_kind(tok);
     store8(tok + eq, 61);
     if ((kind & BL_DANGER_ANY_VALUE) != 0) { return 1; }
     if ((kind & BL_DANGER_IF_OFF) != 0) { return _bootloader_value_is_off(val, vlen); }

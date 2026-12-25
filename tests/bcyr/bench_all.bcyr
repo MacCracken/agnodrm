@@ -59,7 +59,7 @@ fn do_bench(name) { return bench_new(name); }
 #
 # The copy is zero-padded to a whole number of words, so a word-at-a-time
 # reader never reads past the allocation. Literals the LIBRARY compares against
-# internally (udev's subsystem names, bootloader's danger map) are not inputs
+# internally (udev's subsystem names, bootloader's denylist) are not inputs
 # and are not copied; they are part of what the row measures.
 fn ba_aligned_cstr(s) {
     var n = strlen(s);
@@ -117,7 +117,7 @@ fn bench_errors() {
         var k = 0;
         # A constant, so this times the wrapper. Through 1.7.1 it called sys_getpid()
         # here, and 279 of the row's 280 ns were the kernel's.
-        while (k < BA_OPS) { wrap_syscall(1234); k = k + 1; }
+        while (k < BA_OPS) { drm_wrap_syscall(1234); k = k + 1; }
         bench_batch_stop(b, BA_OPS);
         ri = ri + 1;
     }
@@ -453,9 +453,8 @@ fn bench_parsers() {
 
 fn main() {
     alloc_init();
-    # A fixed hash seed. The stdlib draws one per process, and with the danger map 43 keys
-    # in 64 slots, validate_cmdline_safe swung 474-2974 ns across seeds and map_get_miss
-    # 40-76 ns: rows that move that far between runs cannot show a regression.
+    # A fixed hash seed. The stdlib draws one per process, and map_get_miss swung 40-76 ns
+    # across seeds: a row that moves that far between runs cannot show a regression.
     _hm_seed = 0x9E3779B97F4A7C15;
     println("================================================================");
     println("  agnodrm bench — device model + deferred, batch-amortized (10K x 100)");   #skip-lint

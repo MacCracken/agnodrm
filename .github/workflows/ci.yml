@@ -195,6 +195,11 @@ jobs:
           [ $fail -eq 0 ] || exit 1
           echo "both dist bundles and their sidecars match src/"
 
+      - name: Bundle beside sigil
+        # sigil has three of this library's old function names. A consumer of both defines
+        # AGNODRM_PREFIXED_ONLY, and then no name may be defined twice.
+        run: scripts/audit.sh --check-names
+
       - name: Build (DCE)
         # cyrius exits 0 on three warn-only classes, so every build log in
         # this workflow is read by `scripts/audit.sh --check-build-log` — the
@@ -291,10 +296,9 @@ jobs:
           done
 
       - name: Cross-build agnos
-        # agnodrm carries #ifdef CYRIUS_TARGET_AGNOS gating across
-        # drm/udev/fuse/bootloader/netns/journald/update (added 1.4.6 +
-        # 1.5.0). Without this step those codepaths are only ever compiled
-        # in the Linux configuration and nothing verifies the agnos one.
+        # drm/udev/fuse/bootloader/netns/journald/update answer differently
+        # off Linux, and util has agnos arms of its own. Without this step
+        # those codepaths are only ever compiled in the Linux configuration.
         #
         # No toolchain guard, unlike --aarch64: --agnos needs no extra
         # compiler binary — it is the stock x86_64 backend plus the
@@ -318,13 +322,19 @@ jobs:
           echo "agnodrm-agnos: $(wc -c < build/agnodrm-agnos) bytes"
           # src/main.cyr reaches only the core modules, and cyrius reports an
           # undefined function only inside a reachable fn, so the build above
-          # never compiled the agnos arms of journald / netns / bootloader /
+          # never compiled the off-Linux arms of journald / netns / bootloader /
           # update / fuse. The API probe calls every public fn (1.6.2).
           scripts/gen-api-probe.sh > /tmp/api_probe.cyr
           CYRIUS_DCE=1 cyrius build --agnos /tmp/api_probe.cyr /tmp/api_probe_agnos \
             > /tmp/build_probe_agnos.log 2>&1 || {
             cat /tmp/build_probe_agnos.log; echo "ERROR: agnos API-probe build failed"; exit 1; }
           scripts/audit.sh --check-build-log "agnos API probe" /tmp/build_probe_agnos.log
+
+      - name: Cross-build Windows and macOS
+        # Every public fn, then the test of what the library answers off Linux. Compiled
+        # here and not run: this runner has neither system. The PE is run under wine by
+        # `scripts/audit.sh` on a host that has it; nothing runs the Mach-O files.
+        run: scripts/audit.sh --cross-build /tmp/api_probe.cyr tests/tcyr/test_targets.tcyr
 
       - name: Smoke test
         run: |
@@ -408,16 +418,14 @@ jobs:
           # Writes to system paths that agnodrm shouldn't touch
           scan "writes to /bin"  '"/bin/'
           scan "writes to /sbin" '"/sbin/'
-          # Unbounded fn-scope buffers (cyrius emits `var buf[N]` inside
-          # functions as STATIC DATA, not stack — consecutive calls
-          # share the backing memory; any returned Str/buf borrow into
-          # them is invalidated by the next call). Per audit F-5
-          # (2026-04-26), surface anything >= 4 KB to make the class
-          # visible. >= 64 KB fails the build.
+          # Large fn-scope buffers. `var buf[N]` inside a function is N
+          # bytes of its stack frame, so nothing may keep a pointer into it
+          # past the return. Surface anything >= 4 KB; >= 64 KB fails the
+          # build.
           awk -F: '
             /var [A-Za-z_][A-Za-z0-9_]*\[[0-9]+\]/ {
               match($0, /\[[0-9]+\]/); s=substr($0,RSTART+1,RLENGTH-2); n=s+0;
-              if (n >= 65536) print FILENAME":"NR": FAIL large static buffer ("n" bytes): "$0
+              if (n >= 65536) print FILENAME":"NR": FAIL large fn-scope buffer ("n" bytes): "$0
               else if (n >= 4096) print FILENAME":"NR": warn fn-scope buffer ("n" bytes): "$0
             }' src/*.cyr | tee /tmp/bigbuf.txt
           if grep -q "^.*: FAIL " /tmp/bigbuf.txt; then FAIL=1; fi

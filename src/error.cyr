@@ -27,9 +27,10 @@ enum SysErrorKind {
 }
 
 # ================================================================
-# Errno constants (Linux x86_64)
+# Errno constants
 # ================================================================
 
+# The same number on every target.
 enum Errno {
     EPERM = 1;
     ENOENT = 2;
@@ -38,7 +39,6 @@ enum Errno {
     EIO = 5;
     ENXIO = 6;
     EBADF = 9;
-    EAGAIN = 11;
     ENOMEM = 12;
     EACCES = 13;
     EFAULT = 14;
@@ -53,6 +53,29 @@ enum Errno {
     ENOSPC = 28;
     EPIPE = 32;
     ERANGE = 34;
+}
+
+# These differ on Darwin, where the stdlib's syscalls answer in Darwin's numbering: 38 there
+# is ENOTSOCK, and 61 is ECONNREFUSED. The values are the macOS SDK's sys/errno.h.
+#ifdef CYRIUS_TARGET_MACOS
+enum DrmErrnoTarget {
+    EAGAIN = 35;
+    EMSGSIZE = 40;
+    EADDRINUSE = 48;
+    ENOBUFS = 55;
+    ETIMEDOUT = 60;
+    ECONNREFUSED = 61;
+    ELOOP = 62;
+    ENOTEMPTY = 66;
+    ENOSYS = 78;
+    EOVERFLOW = 84;
+    ENODATA = 96;
+    EOPNOTSUPP = 102;
+}
+#endif
+#ifndef CYRIUS_TARGET_MACOS
+enum DrmErrnoTarget {
+    EAGAIN = 11;
     ENOSYS = 38;
     ENOTEMPTY = 39;
     ELOOP = 40;
@@ -62,9 +85,10 @@ enum Errno {
     EOPNOTSUPP = 95;
     EADDRINUSE = 98;
     ENOBUFS = 105;
-    ECONNREFUSED = 111;
     ETIMEDOUT = 110;
+    ECONNREFUSED = 111;
 }
+#endif
 
 # ================================================================
 # Error struct: { kind, errno, message_ptr }
@@ -87,13 +111,20 @@ fn drm_syserr_pack(kind, errno): i64 {
     return kind << 16 | (errno & 0xFFFF);
 }
 
-# Create a new error with message (heap-allocated, cold path)
-fn drm_syserr_new(kind, errno, message): i64 {
-    var e = alloc(24);
+# An error with a message, 24 bytes from Allocator `al`. With no memory for it, the packed
+# form: the kind and errno survive and the message does not.
+fn _drm_syserr_new_a(al, kind, errno, message): i64 {
+    var e = alloc_via(al, 24);
+    if (e == 0) { return drm_syserr_pack(kind, errno); }
     store64(e, kind);
     store64(e + 8, errno);
     store64(e + 16, message);
     return e;
+}
+
+# Create a new error with message (heap-allocated, cold path)
+fn drm_syserr_new(kind, errno, message): i64 {
+    return _drm_syserr_new_a(default_alloc(), kind, errno, message);
 }
 
 # Get error kind (works for both packed and heap errors)
@@ -251,9 +282,8 @@ fn drm_syserr_print(e): i64 {
 # its kind when it carries none. Returns 0 only if the Result is Ok. (Through 1.7.1
 # an Err with errno 0, which every drm_err_unknown is, returned 0 and read as success.)
 # 6.6.0 value form: a Result is a register PAIR, so both halves must be passed —
-# `var t, v = f(); result_print_err(t, v);`. Was 1-arg over the boxed form.
-# Signature matches sigil's `result_print_err`, which made this same move first.
-fn result_print_err(res_tag, res): i64 {
+# `var t, v = f(); drm_result_print_err(t, v);`.
+fn drm_result_print_err(res_tag, res): i64 {
     if (is_ok(res_tag) == 1) { return 0; }
     var e = res;
     drm_syserr_print(e);
@@ -279,17 +309,31 @@ fn result_print_err(res_tag, res): i64 {
 # Fds and temp files in a Result-returning fn are released explicitly on each exit
 #    path. cyrius 6.6.0 – 6.6.6 skipped `defer` on a value-form Result return, and
 #    agnodrm leaked one fd per call in nine fns through 1.6.1. It is fixed at 6.6.7,
-#    which has been the consumer floor since 1.7.1, so `defer` is usable again;
+#    below the consumer floor since 1.7.2, so `defer` is usable again;
 #    test_fd_hygiene guards either form. See
 #    docs/development/issues/archive/2026-09-22-cyrius-defer-skipped-on-result-return.md.
 
 # Check if a syscall return value indicates error (negative = errno)
-fn is_syscall_err(ret): i64 {
+fn drm_is_syscall_err(ret): i64 {
     return ret < 0;
 }
 
 # Wrap a raw syscall return: Ok(ret) if >= 0, Err(from_errno) if < 0
-fn wrap_syscall(ret): i64 {
+fn drm_wrap_syscall(ret): i64 {
     if (ret < 0) { return drm_err_from_syscall_ret(ret); }
     return Ok(ret);
 }
+
+# The names these three had through 1.8.1. sigil has all three too, so a program holding both
+# libraries runs whichever came last for every caller. Define AGNODRM_PREFIXED_ONLY, in
+# `[build] defines` or with -D, to leave them out and let sigil's stand.
+#ifndef AGNODRM_PREFIXED_ONLY
+#deprecated("use drm_result_print_err, or define AGNODRM_PREFIXED_ONLY to drop this name; removed in agnodrm 2.0.0")
+fn result_print_err(res_tag, res): i64 { return drm_result_print_err(res_tag, res); }
+
+#deprecated("use drm_is_syscall_err, or define AGNODRM_PREFIXED_ONLY to drop this name; removed in agnodrm 2.0.0")
+fn is_syscall_err(ret): i64 { return drm_is_syscall_err(ret); }
+
+#deprecated("use drm_wrap_syscall, or define AGNODRM_PREFIXED_ONLY to drop this name; removed in agnodrm 2.0.0")
+fn wrap_syscall(ret): i64 { return drm_wrap_syscall(ret); }
+#endif

@@ -130,10 +130,10 @@ fn _fuse_collect_mounts(fd, fuse_only): i64 {
 
 # Read this host's mounts. Returns Result: Ok(vec of fuse_mount) or Err.
 fn _fuse_read_mounts(fuse_only): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return Ok(vec_new());    # agnos has no /proc/mounts and no FUSE — zero mounts
+    #ifndef CYRIUS_TARGET_LINUX
+    return Ok(vec_new());    # no /proc/mounts off Linux: zero mounts
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var fd = sys_open("/proc/mounts", O_RDONLY, 0);
     if (fd < 0) {
         return drm_err_io(0 - fd, "failed to open /proc/mounts");
@@ -241,10 +241,10 @@ fn fuse_extract_field(line, linelen, field_idx): i64 {
 # A count equal to max_mounts may mean there are more.
 # Returns Result: Ok(count) or Err.
 fn fuse_parse_proc_mounts(result_arr, max_mounts, fuse_only): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return Ok(0);            # agnos has no /proc/mounts and no FUSE — zero mounts
+    #ifndef CYRIUS_TARGET_LINUX
+    return Ok(0);            # no /proc/mounts off Linux: zero mounts
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (_agnodrm_out_ok(result_arr, max_mounts) != 1) {
         return drm_err_invalid_argument("result array is null or max_mounts is negative");
     }
@@ -278,10 +278,10 @@ fn fuse_parse_proc_mounts(result_arr, max_mounts, fuse_only): i64 {
 # and sshfs's -o ssh_command= runs a program (audit F-23). extra_opts is the caller's to
 # trust: it is options by definition.
 fn fuse_mount(device, mountpoint, fuse_type, extra_opts): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("fuse mount");   # agnos has no FUSE / fusermount
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("fuse mount");   # fusermount is Linux's
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (device == 0) { return drm_err_invalid_argument("fuse device is null"); }
     if (mountpoint == 0) { return drm_err_invalid_argument("fuse mountpoint is null"); }
     if (fuse_type == 0) { return drm_err_invalid_argument("fuse type is null"); }
@@ -331,10 +331,10 @@ fn _fuse_unmount_tool(): i64 {
 # Run `fusermount <flag> -- <mountpoint>`. The "--" keeps a mountpoint starting with '-'
 # from reading as an option.
 fn _fuse_run_unmount(mountpoint, flag, errmsg): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("fuse unmount");   # agnos has no FUSE / fusermount
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("fuse unmount");   # fusermount is Linux's
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (mountpoint == 0) { return drm_err_invalid_argument("unmount mountpoint is null"); }
     if (strlen(mountpoint) == 0) { return drm_err_invalid_argument("unmount mountpoint is empty"); }
 
@@ -370,10 +370,10 @@ fn fuse_unmount_lazy(mountpoint): i64 {
 # Check whether FUSE is available on this system (/dev/fuse exists).
 # Returns 1 if available, 0 otherwise.
 fn fuse_is_available(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return 0;               # agnos has no /dev/fuse — FUSE unavailable
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0;               # no /dev/fuse off Linux
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     return sys_access("/dev/fuse", 0) == 0;   # mode 0 = F_OK; the stdlib names no access modes
     #endif
 }
@@ -386,10 +386,10 @@ fn fuse_is_available(): i64 {
 # Checks: not null, exists, is a directory, is not the root directory by any spelling.
 # Returns Result: Ok(0) or Err.
 fn fuse_validate_mountpoint(path): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("fuse mountpoint validation");   # agnos has no FUSE
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("fuse mountpoint validation");   # nothing to mount on
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (path == 0 || strlen(path) == 0) {
         return drm_err_invalid_argument("mountpoint path is empty");
     }
@@ -398,13 +398,13 @@ fn fuse_validate_mountpoint(path): i64 {
     # sits at +24 on x86_64 but +16 on aarch64, where a raw +24 reads st_uid
     # and rejected every directory. Size and offset come from the stdlib's
     # per-target Stat enum.
-    var statbuf = alloc(STAT_BUFSZ);
-    var ret = sys_stat(path, statbuf);
+    var statbuf[STAT_BUFSZ];
+    var ret = sys_stat(path, &statbuf);
     if (ret < 0) {
         return drm_err_invalid_argument("mountpoint does not exist");
     }
 
-    var mode = load32(statbuf + STAT_MODE);
+    var mode = load32(&statbuf + STAT_MODE);
     # S_IFDIR = 0x4000 = 16384
     if ((mode & 0xF000) != 0x4000) {
         return drm_err_invalid_argument("mountpoint is not a directory");
@@ -412,10 +412,10 @@ fn fuse_validate_mountpoint(path): i64 {
 
     # Root by identity, so "//", "/." and "/tmp/.." are caught too. st_dev is at +0 and
     # st_ino at +8 on x86_64 and aarch64 alike; the stdlib names neither.
-    var rootbuf = alloc(STAT_BUFSZ);
-    if (sys_stat("/", rootbuf) == 0) {
-        if (load64(statbuf) == load64(rootbuf)) {
-            if (load64(statbuf + 8) == load64(rootbuf + 8)) {
+    var rootbuf[STAT_BUFSZ];
+    if (sys_stat("/", &rootbuf) == 0) {
+        if (load64(&statbuf) == load64(&rootbuf)) {
+            if (load64(&statbuf + 8) == load64(&rootbuf + 8)) {
                 return drm_err_invalid_argument("cannot use filesystem root as mountpoint");
             }
         }

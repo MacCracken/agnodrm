@@ -22,7 +22,8 @@ deferred Linux-eccentric group (`journald`, `netns`, `bootloader`, `update`,
 - `drm_syserr_pack(kind, errno)` encodes `kind << 16 | errno`, zero-alloc. `errno` is masked to its 16 bits, because the packed and heap forms are told apart by value: unmasked, a stray return of -0x100000 read as a heap pointer and crashed (1.7.2).
 - `drm_syserr_new(kind, errno, message)` heap-allocates for diagnostics, cold path only.
 - `drm_err_from_syscall_ret()` maps known errnos to typed variants. A bare agnos `-1` reads as `EPERM`.
-- `result_print_err` returns nonzero for every `Err`. Through 1.7.1 an `Err` with errno 0, which is every `drm_err_unknown`, returned 0, so a caller using it as an exit code reported success.
+- On macOS the errno names hold Darwin's values, since those are what its syscalls answer with.
+- `drm_result_print_err` returns nonzero for every `Err`. Through 1.7.1 an `Err` with errno 0, which is every `drm_err_unknown`, returned 0, so a caller using it as an exit code reported success.
 
 ## util
 
@@ -50,10 +51,14 @@ deferred Linux-eccentric group (`journald`, `netns`, `bootloader`, `update`,
 
 ## drm
 
-- `DRM_IOCTL_VERSION` and `DRM_IOCTL_GET_CAP` go through `sys_ioctl`, with the retry on `EINTR` and `EAGAIN` that libdrm's `drmIoctl` does, bounded at 64 tries.
+- Four ioctls: `DRM_IOCTL_VERSION`, `DRM_IOCTL_GET_CAP`, `DRM_IOCTL_MODE_GETRESOURCES` and `DRM_IOCTL_MODE_GETCONNECTOR`. All go through `sys_ioctl`, with the retry on `EINTR` and `EAGAIN` that libdrm's `drmIoctl` does, bounded at 64 tries.
 - `DRM_IOCTL_VERSION` is `0xC0406400`, `struct drm_version` being 64 bytes. Through 1.7.1 it encoded 72. `drm_ioctl` takes the caller's size, so real kernels answered, but qemu-user and an ioctl-number allowlist refused it (1.7.2, audit F-35).
 - **`drm_open` opens only DRM devices.** It requires a character device that answers `DRM_IOCTL_VERSION`, and closes anything else, so a regular file, `/dev/ptmx` or `/dev/kvm` cannot come back as an `Ok` fd (1.7.2, audit F-38). `O_NOCTTY` keeps a tty opened by mistake from becoming the controlling terminal.
-- **Opening a card node takes DRM master when none is held.** A caller that only queries should open a render node: both ioctls here are `DRM_RENDER_ALLOW`.
+- **Opening a card node takes DRM master when none is held.** A caller that needs only the version or a capability should open a render node, since both ioctls are `DRM_RENDER_ALLOW`. The connector queries are not, so `drm_list_connectors` needs a card node, and gets `EACCES` from a render node. Close it when done.
+- **The connector queries only read (1.9.0).** They set no mode. A `GETCONNECTOR` with no room for a mode asks the kernel, when it comes from the DRM master, to probe the display, which is slow and can disturb it. This one always gives room for some, so it never asks.
+- **A connector's answer is bounded:** at most 256 connectors and 4096 modes each. Past either the call is `Err(EOVERFLOW)`, not a short list, and each mode's name gets its NUL here rather than on trust. The sizes and most of the timings come from the display itself, so they are untrusted numbers.
+- **Struct sizes are checked when it compiles.** Before cyrius 6.7.10 a narrow struct field took 8 bytes, and the kernel's answer would have been read at the wrong offsets with no error. An `#assert` on each size stops that build.
+- **A poller's memory (1.9.0).** Each query has an `_a` form that allocates from the caller's Allocator alone, the message of an `Err` included. A failed call gives back what it took.
 - **Privilege: read and write on the node.** `card*` is usually `video`, `renderD*` usually `render`.
 - `drm_verinfo_date` is `"0"` on current kernels, which no longer carry a driver date.
 - Buffer sizes from kernel capped to prevent malicious responses from causing OOM.
@@ -104,6 +109,7 @@ deferred Linux-eccentric group (`journald`, `netns`, `bootloader`, `update`,
 - **The state file is read strictly (audit F-30, F-31, F-53).** A token-walking reader refuses anything but one whole object with `current_slot` 1 or 2 and fields of the right type, so text inside a string is never read as a key. `update_save_state` refuses a value JSON would have to escape. Only a missing state file counts as fresh: one that cannot be read or parsed still holds the rollback record, so `update_switch_slot` and `update_apply` refuse rather than overwrite it.
 - **`update_apply` trusts only `agnos.slot=` on the kernel cmdline (1.7.1).** The state file records where the next boot goes, so it is wrong between a switch and the reboot and after a firmware fallback, and a wrong answer overwrites the running root. With no token, or an unreadable one, the call refuses. Tokens split as the kernel splits them, and two that disagree are an `Err`. `update_get_current_slot` keeps its fallbacks as a guess for display. A host needs `agnos.slot=` in its boot entries to take updates.
 - Since 1.6.2, `update_atomic_copy` fails when the fsync fails, as `update_atomic_write` always did. Before, it renamed an unflushed file over the target.
+- `update_state_to_json` holds every field since 1.9.0, `previous` among them, and escapes its strings.
 - `update_state_to_json` emitted the `pending` cstring as an integer through 1.6.1, so a pending update exposed a heap address in the JSON. Since 1.6.2 it is a quoted string, or `null`.
 
 ## journald
@@ -112,6 +118,7 @@ deferred Linux-eccentric group (`journald`, `netns`, `bootloader`, `update`,
 - Journal protocol: `KEY=VALUE\n` for single-line, binary length prefix for multi-line (real since 1.7.1: until then a value's newline ended its field, and the rest parsed as forged fields, audit F-9). `journald_send_fields` skips a field name the journal would not accept.
 - `journald_send_fields` skips field names the journal would not accept, which covers newlines and `=` (injection prevention).
 - No authentication — any process can write to the journal socket.
+- The socket address is built for each send. Through 1.8.1 it was built once and kept on the heap, and a first send inside a caller's allocation scope left it in memory the scope then took back: later sends failed with `EINVAL`.
 - The bytes of a message reach the journal as given, ESC included, so a reader that writes them to a terminal must filter them (CVE-2026-40228 was journald's own `ForwardToWall` doing that).
 - A message too big for one datagram, about 212 KB, goes as a sealed memfd with the same bytes, as `sd_journal_sendv` does, and nothing is cut. journald takes it or drops it without telling the sender, so `Ok` means sent, not stored. It first asks for `MFD_NOEXEC_SEAL`, needed under `vm.memfd_noexec=2`, and falls back on a kernel before 6.3 that refuses it; neither branch can be forced on a modern default host, so neither has been run.
 - `journald_send_fields` refuses extras that restate `MESSAGE`, `PRIORITY` or `SYSLOG_IDENTIFIER` (audit F-46).
@@ -163,7 +170,7 @@ deferred Linux-eccentric group (`journald`, `netns`, `bootloader`, `update`,
     continuation line was dropped.
   - Output that fills the 64 KiB capture buffer is refused rather than parsed truncated.
 - **Privilege: read access to /boot.**
-- Kernel cmdline validation uses single-pass tokenizer with hashmap danger lookup.
+- Kernel cmdline validation uses a single-pass tokenizer and a table of the listed parameters, in static storage. **Through 1.8.1 that table was a hashmap on the heap.** If the first validation ran inside an allocation scope (cyrius 6.7.19's `alloc_push`), the scope's memory was reused under it, and `quiet rd.break`, refused before, came back `Ok(0)`. It needs a caller that uses such scopes (1.9.0).
 - **`bootloader_validate_kernel_cmdline` is a DENYLIST, not an authorisation
   boundary.** `Ok(0)` means "no listed parameter matched" — it does **not**
   mean the cmdline is safe. Every space-separated word is checked, inside quotes too:
@@ -184,7 +191,7 @@ deferred Linux-eccentric group (`journald`, `netns`, `bootloader`, `update`,
 
 ## All modules
 
-- **`defer` and Results.** cyrius 6.6.0–6.6.6 skipped a `defer` block when the fn returned a value-form Result. Through 1.6.1 agnodrm leaked one fd or socket per call in eight fns (`journald_send` leaked a socket per log line, a slow path to `EMFILE`) and left the nft temp file behind in a ninth. Since 1.6.2 every release is explicit. `defer` is fixed at 6.6.7, the consumer floor since 1.7.1. `tests/tcyr/test_integration.tcyr` `test_fd_hygiene` counts `/proc/self/fd` around repeated calls. Tracker (closed): `docs/development/issues/archive/2026-09-22-cyrius-defer-skipped-on-result-return.md`.
+- **`defer` and Results.** cyrius 6.6.0–6.6.6 skipped a `defer` block when the fn returned a value-form Result. Through 1.6.1 agnodrm leaked one fd or socket per call in eight fns (`journald_send` leaked a socket per log line, a slow path to `EMFILE`) and left the nft temp file behind in a ninth. Since 1.6.2 every release is explicit. `defer` is fixed at 6.6.7, below the consumer floor since 1.7.2. `tests/tcyr/test_integration.tcyr` `test_fd_hygiene` counts `/proc/self/fd` around repeated calls. Tracker (closed): `docs/development/issues/archive/2026-09-22-cyrius-defer-skipped-on-result-return.md`.
 - **No raw syscalls or flag literals** (1.6.2). Every syscall goes through a stdlib per-target
   helper and every open flag / stat offset is a per-target name. Raw values caused 1.6.1's aarch64
   `O_DIRECT`-for-`O_DIRECTORY` bug and 1.6.2's aarch64 `st_uid`-for-`st_mode` bug in

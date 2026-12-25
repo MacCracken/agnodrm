@@ -1,10 +1,19 @@
 # drm.cyr — DRM (Direct Rendering Manager) device interface
 # Ported from rust-old/src/drm.rs
 #
-# Enumerate GPU devices under /dev/dri/, query driver version
-# and capabilities via ioctl. Every kernel call goes through the
-# stdlib's per-target sys_* wrappers (sys_open / sys_getdents64 /
-# sys_ioctl / sys_close), never a raw syscall number.
+# Enumerate GPU devices under /dev/dri/, query driver version,
+# capabilities, connectors and modes via ioctl. Nothing here sets a
+# mode. Every kernel call goes through the stdlib's per-target sys_*
+# wrappers (sys_open / sys_getdents64 / sys_ioctl / sys_close), never
+# a raw syscall number.
+#
+# DRM is Linux's. Elsewhere a list is empty and a request is refused.
+#
+# Memory: every query has an `_a` form that takes an Allocator first.
+# All it hands back, its Err's message included, is from that
+# Allocator, and each result is one block, so a caller gives it back
+# with free_via, or all of it at once with its arena's reset. The
+# plain form is the same query over the global heap, which never frees.
 #
 # Requires: src/error.cyr, lib/syscalls.cyr
 
@@ -32,9 +41,14 @@ include "src/util.cyr"
 # = (3 << 30) | (16 << 16) | (0x64 << 8) | 0x0C
 # = 0xC010640C
 
+# DRM_IOCTL_MODE_GETRESOURCES: _IOWR('d', 0xA0, 64), DRM_IOCTL_MODE_GETCONNECTOR:
+# _IOWR('d', 0xA7, 80). The structs they encode are below, by those sizes.
+
 enum DrmIoctl {
     DRM_IOCTL_VERSION = 0xC0406400;
     DRM_IOCTL_GET_CAP = 0xC010640C;
+    DRM_IOCTL_MODE_GETRESOURCES = 0xC04064A0;
+    DRM_IOCTL_MODE_GETCONNECTOR = 0xC05064A7;
 }
 
 # DRM capability IDs
@@ -66,6 +80,7 @@ enum DrmConnectorType {
     DRM_CONN_SVIDEO = 6;
     DRM_CONN_LVDS = 7;
     DRM_CONN_COMPONENT = 8;
+    DRM_CONN_DIN = 9;
     DRM_CONN_DISPLAYPORT = 10;
     DRM_CONN_HDMIA = 11;
     DRM_CONN_HDMIB = 12;
@@ -73,6 +88,9 @@ enum DrmConnectorType {
     DRM_CONN_EDP = 14;
     DRM_CONN_VIRTUAL = 15;
     DRM_CONN_DSI = 16;
+    DRM_CONN_DPI = 17;
+    DRM_CONN_WRITEBACK = 18;
+    DRM_CONN_SPI = 19;
     DRM_CONN_USB = 20;
 }
 
@@ -93,22 +111,38 @@ enum DrmOpenFlags {
     DRM_IOCTL_MAX_TRIES = 64;
 }
 
+# Test seams, 0 outside tests/tcyr: a fn(fd, request, arg) that answers in the kernel's
+# place, and a directory to list in place of /dev/dri.
+var _drm_ioctl_fn = 0;
+var _drm_dri_dir = 0;
+
 # sys_ioctl with the retry libdrm's drmIoctl does: a signal or a busy driver is not a
 # failure of the request. Bounded, so a driver stuck on EAGAIN cannot hold the caller.
 fn _drm_ioctl(fd, request, arg): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return 0 - ENOSYS;           # agnos has no DRM subsystem, and older stdlibs no sys_ioctl
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - ENOSYS;           # no DRM subsystem
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    var ret = sys_ioctl(fd, request, arg);
-    var tries = 1;
-    while (ret == 0 - EINTR || ret == 0 - EAGAIN) {
-        if (tries >= DRM_IOCTL_MAX_TRIES) { break; }
-        ret = sys_ioctl(fd, request, arg);
+    #ifdef CYRIUS_TARGET_LINUX
+    var tries = 0;
+    var ret = 0 - EAGAIN;
+    while (tries < DRM_IOCTL_MAX_TRIES) {
+        if (_drm_ioctl_fn != 0) {
+            ret = fncall3(_drm_ioctl_fn, fd, request, arg);
+        } else {
+            ret = sys_ioctl(fd, request, arg);
+        }
+        if (ret != 0 - EINTR) {
+            if (ret != 0 - EAGAIN) { break; }
+        }
         tries = tries + 1;
     }
     return ret;
     #endif
+}
+
+# Err with a message, from Allocator `al`.
+fn _drm_err_a(al, kind, errno, message): i64 {
+    return Err(_drm_syserr_new_a(al, kind, errno, message));
 }
 
 # ================================================================
@@ -146,11 +180,13 @@ enum DrmVerOff {
 
 # ================================================================
 # Version result struct
-# 6 fields (3 i64 + 3 ptr) * 8 = 48 bytes. Accessors auto-generated.
+# 6 fields (3 i64 + 3 ptr) * 8 = 48 bytes. Accessors and the JSON writers,
+# drm_verinfo_to_json(v, sb) and drm_verinfo_to_json_a(al, v, sb), auto-generated.
 # ================================================================
 
 #derive(accessors)
-struct drm_verinfo { major; minor; patch; name; date; desc; }
+#derive(Serialize, writer)
+struct drm_verinfo { major; minor; patch; name: cstring; date: cstring; desc: cstring; }
 
 fn drm_verinfo_new(major, minor, patch, name, date, desc): i64 {
     var v = alloc(48);
@@ -163,27 +199,116 @@ fn drm_verinfo_new(major, minor, patch, name, date, desc): i64 {
     return v;
 }
 
-# Hand-rolled JSON serializer — cstring fields; see roadmap.md V1.1.12.
-fn drm_verinfo_to_json(v, sb): i64 {
-    str_builder_add_cstr(sb, "{\"major\":");
-    str_builder_add_int(sb, drm_verinfo_major(v));
-    str_builder_add_cstr(sb, ",\"minor\":");
-    str_builder_add_int(sb, drm_verinfo_minor(v));
-    str_builder_add_cstr(sb, ",\"patch\":");
-    str_builder_add_int(sb, drm_verinfo_patch(v));
-    str_builder_add_cstr(sb, ",\"name\":");
-    agnodrm_json_emit_cstr_or_null(sb, drm_verinfo_name(v));
-    str_builder_add_cstr(sb, ",\"date\":");
-    agnodrm_json_emit_cstr_or_null(sb, drm_verinfo_date(v));
-    str_builder_add_cstr(sb, ",\"desc\":");
-    agnodrm_json_emit_cstr_or_null(sb, drm_verinfo_desc(v));
-    str_builder_add_cstr(sb, "}");
-    return 0;
-}
-
 # ================================================================
 # Device enumeration
 # ================================================================
+
+#ifdef CYRIUS_TARGET_LINUX
+# Give back the `n` blocks listed in `arr`, and clear their entries.
+fn _drm_free_list(al, arr, n): i64 {
+    var i = 0;
+    while (i < n) {
+        free_via(al, load64(arr + i * 8));
+        store64(arr + i * 8, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A walk of `dir`, which ends in a slash, for the names that start with `prefix`: `count` of
+# at most `max` paths so far at `out`, each from Allocator `al`.
+struct _drm_walk { al; out; max; count; dir; prefix; }
+
+# Add the matching entries of the `nread` bytes of dirent64 records at `buf`. Returns 0, or
+# -ENOMEM.
+fn _drm_walk_take(w: *_drm_walk, buf, nread): i64 {
+    var plen = strlen(w.prefix);
+    var dlen = strlen(w.dir);
+    var pos = 0;
+    # dirent64: d_ino(8), d_off(8), d_reclen(2), d_type(1), d_name(...)
+    # d_name therefore starts at +19, so a record is at least 20 bytes.
+    while (pos + 20 <= nread) {
+        # Validate d_reclen before trusting it: reclen == 0 would spin this
+        # loop forever, and a reclen running past nread would walk name_ptr
+        # into uninitialized heap. devtmpfs makes both unreachable today —
+        # this is defence-in-depth against a malformed dirent stream.
+        var reclen = load16(buf + pos + 16);
+        if (reclen < 20) { return 0; }
+        if (pos + reclen > nread) { return 0; }
+
+        var name_ptr = buf + pos + 19;
+        var name_max = reclen - 19;      # bytes available to d_name
+        pos = pos + reclen;
+
+        # Bounded NUL scan — d_name is padded, not guaranteed terminated
+        # within our read window, so never hand it to strlen().
+        var nlen = 0;
+        while (nlen < name_max) {
+            if (load8(name_ptr + nlen) == 0) { break; }
+            nlen = nlen + 1;
+        }
+
+        if (nlen < plen) { continue; }
+        if (memeq(name_ptr, w.prefix, plen) != 1) { continue; }
+        if (w.count >= w.max) { return 0; }
+        var path = alloc_via(w.al, dlen + nlen + 1);
+        if (path == 0) { return 0 - ENOMEM; }
+        memcpy(path, w.dir, dlen);
+        memcpy(path + dlen, name_ptr, nlen);
+        store8(path + dlen + nlen, 0);
+        store64(w.out + w.count * 8, path);
+        w.count = w.count + 1;
+    }
+    return 0;
+}
+#endif
+
+# List the nodes under /dev/dri whose names start with `prefix`.
+fn _drm_list_nodes(al, result_arr, max, prefix): i64 {
+    #ifndef CYRIUS_TARGET_LINUX
+    return Ok(0);                # no DRM subsystem (/dev/dri): no nodes to enumerate
+    #endif
+    #ifdef CYRIUS_TARGET_LINUX
+    if (_agnodrm_out_ok(result_arr, max) != 1) {
+        return _drm_err_a(al, DRM_ERR_INVALID_ARGUMENT, EINVAL, "result array is null or its capacity is negative");
+    }
+    var w: _drm_walk;
+    w.al = al;
+    w.out = result_arr;
+    w.max = max;
+    w.count = 0;
+    w.dir = "/dev/dri/";
+    if (_drm_dri_dir != 0) { w.dir = _drm_dri_dir; }
+    w.prefix = prefix;
+    # O_RDONLY | O_DIRECTORY. Spell the per-target symbol: the old raw 0x10000 is
+    # O_DIRECTORY on x86_64 but O_DIRECT on arm64, so aarch64 got EINVAL (CHANGELOG 1.6.1).
+    var fd = sys_open(w.dir, O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (fd == 0 - ENOENT) {
+            return _drm_err_a(al, DRM_ERR_NOT_SUPPORTED, ENOSYS, "DRM (/dev/dri not found)");
+        }
+        return _drm_err_a(al, DRM_ERR_IO, 0 - fd, "failed to open /dev/dri");
+    }
+    var bufsz = 4096;
+    var buf = _agnodrm_scratch_new(bufsz);
+    if (buf == 0) {
+        sys_close(fd);
+        return _drm_err_a(al, DRM_ERR_IO, ENOMEM, "no memory to read /dev/dri");
+    }
+    var ret = sys_getdents64(fd, buf, bufsz);
+    while (ret > 0) {
+        ret = _drm_walk_take(&w, buf, ret);
+        if (ret == 0) { ret = sys_getdents64(fd, buf, bufsz); }
+    }
+    sys_close(fd);
+    _agnodrm_scratch_free(buf, bufsz);
+    if (ret < 0) {
+        _drm_free_list(al, result_arr, w.count);
+        return _drm_err_a(al, DRM_ERR_IO, 0 - ret, "failed to read /dev/dri");
+    }
+    return Ok(w.count);
+    #endif
+}
 
 # List DRM card device paths under /dev/dri/.
 # result_arr: pre-allocated array of string pointers.
@@ -191,127 +316,72 @@ fn drm_verinfo_to_json(v, sb): i64 {
 # Returns Result: Ok(count); Err(not_supported) when there is no /dev/dri, or Err for
 # a directory that exists and could not be read.
 fn drm_list_devices(result_arr, max_cards): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return Ok(0);                # agnos has no DRM subsystem (/dev/dri) — no cards to enumerate
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    if (_agnodrm_out_ok(result_arr, max_cards) != 1) {
-        return drm_err_invalid_argument("result array is null or max_cards is negative");
-    }
-    # Open /dev/dri/ directory
-    var dri_path = "/dev/dri";
-    # O_RDONLY | O_DIRECTORY. Spell the per-target symbol: the old raw 0x10000 is
-    # O_DIRECTORY on x86_64 but O_DIRECT on arm64, so aarch64 got EINVAL (CHANGELOG 1.6.1).
-    var fd = sys_open(dri_path, O_DIRECTORY | O_CLOEXEC, 0);
-    if (fd < 0) {
-        if (fd == 0 - ENOENT) { return drm_err_not_supported("DRM (/dev/dri not found)"); }
-        return drm_err_io(0 - fd, "failed to open /dev/dri");
-    }
+    return _drm_list_nodes(default_alloc(), result_arr, max_cards, "card");
+}
 
-    # Read directory entries
-    var bufsz = 4096;
-    var buf = _agnodrm_scratch_new(bufsz);
-    if (buf == 0) {
-        sys_close(fd);
-        return drm_err_io(ENOMEM, "no memory to read /dev/dri");
-    }
-    var count = 0;
+# drm_list_devices with each path from Allocator `al`.
+fn drm_list_devices_a(al, result_arr, max_cards): i64 {
+    return _drm_list_nodes(al, result_arr, max_cards, "card");
+}
 
-    var nread = sys_getdents64(fd, buf, 4096);
-    while (nread > 0) {
-        var pos = 0;
-        while (pos < nread) {
-            # dirent64: d_ino(8), d_off(8), d_reclen(2), d_type(1), d_name(...)
-            # d_name therefore starts at +19, so a record is at least 20 bytes.
-            # Validate d_reclen before trusting it: reclen == 0 would spin this
-            # loop forever, and a reclen running past nread would walk name_ptr
-            # into uninitialized heap. devtmpfs makes both unreachable today —
-            # this is defence-in-depth against a malformed dirent stream.
-            var reclen = load16(buf + pos + 16);
-            var rec_ok = 1;
-            if (reclen < 20) { rec_ok = 0; }
-            if (rec_ok == 1) { if (pos + reclen > nread) { rec_ok = 0; } }
-            if (rec_ok == 0) { pos = nread; continue; }
+# List DRM render node paths, /dev/dri/renderD*, as drm_list_devices lists cards. A render
+# node answers the version and capability queries, and opening one never takes DRM master;
+# connectors need a card node.
+# Returns Result: Ok(count) or Err, as drm_list_devices.
+fn drm_list_render_nodes(result_arr, max_nodes): i64 {
+    return _drm_list_nodes(default_alloc(), result_arr, max_nodes, "renderD");
+}
 
-            var name_ptr = buf + pos + 19;
-            var name_max = reclen - 19;      # bytes available to d_name
-
-            # Bounded NUL scan — d_name is padded, not guaranteed terminated
-            # within our read window, so never hand it to strlen().
-            var nlen = 0;
-            var scanning = 1;
-            while (scanning == 1) {
-                if (nlen >= name_max) { scanning = 0; }
-                if (scanning == 1) {
-                    if (load8(name_ptr + nlen) == 0) { scanning = 0; }
-                    if (scanning == 1) { nlen = nlen + 1; }
-                }
-            }
-
-            # Check if name starts with "card"
-            if (name_max >= 4) {
-                if (memeq(name_ptr, "card", 4) == 1) {
-                    if (count < max_cards) {
-                        var path = alloc(10 + nlen);
-                        memcpy(path, "/dev/dri/", 9);
-                        memcpy(path + 9, name_ptr, nlen);
-                        store8(path + 9 + nlen, 0);
-                        store64(result_arr + count * 8, path);
-                        count = count + 1;
-                    }
-                }
-            }
-            pos = pos + reclen;
-        }
-        nread = sys_getdents64(fd, buf, 4096);
-    }
-    sys_close(fd);
-    _agnodrm_scratch_free(buf, bufsz);
-    if (nread < 0) {
-        return drm_err_io(0 - nread, "failed to read /dev/dri");
-    }
-
-    return Ok(count);
-    #endif
+# drm_list_render_nodes with each path from Allocator `al`.
+fn drm_list_render_nodes_a(al, result_arr, max_nodes): i64 {
+    return _drm_list_nodes(al, result_arr, max_nodes, "renderD");
 }
 
 # ================================================================
 # Open a DRM device
 # ================================================================
 
+#ifdef CYRIUS_TARGET_LINUX
 # 1 if `fd` is a character device that answers DRM_IOCTL_VERSION. The answer is what
-# makes it DRM, on every target: no st_rdev offset is named by the stdlib, and major 226
+# makes it DRM, on every arch: no st_rdev offset is named by the stdlib, and major 226
 # would say less than the driver saying so.
 fn _drm_is_device(fd): i64 {
-    var st = alloc(STAT_BUFSZ);
-    if (sys_fstat(fd, st) != 0) { return 0; }
-    if ((load32(st + STAT_MODE) & 0xF000) != 0x2000) { return 0; }  # S_IFCHR
-    var ver = alloc(DRM_VER_SIZE);
-    memset(ver, 0, DRM_VER_SIZE);
-    if (_drm_ioctl(fd, DRM_IOCTL_VERSION, ver) < 0) { return 0; }
+    var st[STAT_BUFSZ];
+    if (sys_fstat(fd, &st) != 0) { return 0; }
+    if ((load32(&st + STAT_MODE) & 0xF000) != 0x2000) { return 0; }  # S_IFCHR
+    var ver[DRM_VER_SIZE];
+    memset(&ver, 0, DRM_VER_SIZE);
+    if (_drm_ioctl(fd, DRM_IOCTL_VERSION, &ver) < 0) { return 0; }
     return 1;
 }
+#endif
 
 # Open a DRM device by path. Returns Result: Ok(fd) or Err. Anything that is not a DRM
 # device is closed and refused, so a regular file, /dev/ptmx or /dev/kvm cannot come
 # back as an Ok fd (audit F-38). Opening a card node takes DRM master when none is held;
-# a caller that only queries should open a render node, which answers both ioctls here.
+# a caller that only asks for the version or a capability should open a render node.
 fn drm_open(path): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("open DRM device (no DRM subsystem)");  # agnos: display via bhumi scanout
+    return drm_open_a(default_alloc(), path);
+}
+
+# drm_open with an Err's message from Allocator `al`. An Ok takes no memory in either form.
+fn drm_open_a(al, path): i64 {
+    #ifndef CYRIUS_TARGET_LINUX
+    # agnos reaches its display through bhumi's scanout.
+    return _drm_err_a(al, DRM_ERR_NOT_SUPPORTED, ENOSYS, "open DRM device (no DRM subsystem)");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (path == 0) {
-        return drm_err_invalid_argument("drm device path is null");
+        return _drm_err_a(al, DRM_ERR_INVALID_ARGUMENT, EINVAL, "drm device path is null");
     }
-    # Per-target O_* names, as drm_list_devices spells O_DIRECTORY.
+    # Per-target O_* names, as _drm_list_nodes spells O_DIRECTORY.
     var fd = sys_open(path, O_RDWR | O_CLOEXEC | DRM_O_NOCTTY, 0);
     if (fd < 0) {
-        return drm_err_io(0 - fd, "failed to open DRM device");
+        return _drm_err_a(al, DRM_ERR_IO, 0 - fd, "failed to open DRM device");
     }
     if (_drm_is_device(fd) != 1) {
         sys_close(fd);
-        return drm_err_invalid_argument("path is not a DRM device");
+        return _drm_err_a(al, DRM_ERR_INVALID_ARGUMENT, EINVAL, "path is not a DRM device");
     }
     return Ok(fd);
     #endif
@@ -326,62 +396,69 @@ fn drm_close(fd): i64 {
 # Query driver version
 # ================================================================
 
+# A string length the driver reported, held to 0..4096. The field is a __kernel_size_t
+# (u64); read back as i64 anything >= 2^63 reads negative, and `> 4096` alone would not
+# catch that.
+fn _drm_ver_len(n): i64 {
+    if (n < 0) { return 0; }
+    if (n > 4096) { return 4096; }
+    return n;
+}
+
 # Get the DRM driver version for an open device fd.
 # Returns Result: Ok(drm_verinfo_ptr) or Err.
 fn drm_get_driver_version(fd): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("DRM version ioctl (no DRM subsystem)");
+    return drm_get_driver_version_a(default_alloc(), fd);
+}
+
+# drm_get_driver_version from Allocator `al`: the drm_verinfo and its three strings are one
+# block, which begins at the drm_verinfo.
+fn drm_get_driver_version_a(al, fd): i64 {
+    #ifndef CYRIUS_TARGET_LINUX
+    return _drm_err_a(al, DRM_ERR_NOT_SUPPORTED, ENOSYS, "DRM version ioctl (no DRM subsystem)");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     # First call: get string lengths
-    var ver = alloc(DRM_VER_SIZE);
-    memset(ver, 0, DRM_VER_SIZE);
+    var ver[DRM_VER_SIZE];
+    memset(&ver, 0, DRM_VER_SIZE);
 
-    var ret = _drm_ioctl(fd, DRM_IOCTL_VERSION, ver);
+    var ret = _drm_ioctl(fd, DRM_IOCTL_VERSION, &ver);
     if (ret < 0) {
-        return drm_err_syscall_failed(0 - ret, "DRM_IOCTL_VERSION (lengths) failed");
+        return _drm_err_a(al, DRM_ERR_SYSCALL_FAILED, 0 - ret, "DRM_IOCTL_VERSION (lengths) failed");
     }
+    var name_len = _drm_ver_len(load64(&ver + DRM_VER_NAME_LEN));
+    var date_len = _drm_ver_len(load64(&ver + DRM_VER_DATE_LEN));
+    var desc_len = _drm_ver_len(load64(&ver + DRM_VER_DESC_LEN));
 
-    # Read reported lengths (cap at 4096)
-    var name_len = load64(ver + DRM_VER_NAME_LEN);
-    var date_len = load64(ver + DRM_VER_DATE_LEN);
-    var desc_len = load64(ver + DRM_VER_DESC_LEN);
-    # Clamp low as well as high. These fields are __kernel_size_t (u64); read
-    # back as i64 anything >= 2^63 reads negative, and `> 4096` does not catch
-    # that — alloc(negative + 1) below would be handed a bogus size.
-    if (name_len < 0) { name_len = 0; }
-    if (date_len < 0) { date_len = 0; }
-    if (desc_len < 0) { desc_len = 0; }
-    if (name_len > 4096) { name_len = 4096; }
-    if (date_len > 4096) { date_len = 4096; }
-    if (desc_len > 4096) { desc_len = 4096; }
-
-    # Allocate buffers
-    var name_buf = alloc(name_len + 1);
-    var date_buf = alloc(date_len + 1);
-    var desc_buf = alloc(desc_len + 1);
-    memset(name_buf, 0, name_len + 1);
-    memset(date_buf, 0, date_len + 1);
-    memset(desc_buf, 0, desc_len + 1);
+    # The record, then each string with its NUL. Cleared: an Allocator may hand back old bytes.
+    var size = sizeof(drm_verinfo) + name_len + date_len + desc_len + 3;
+    var info = alloc_via(al, size);
+    if (info == 0) { return _drm_err_a(al, DRM_ERR_IO, ENOMEM, "no memory for the driver version"); }
+    memset(info, 0, size);
+    var name_buf = info + sizeof(drm_verinfo);
+    var date_buf = name_buf + name_len + 1;
+    var desc_buf = date_buf + date_len + 1;
 
     # Second call: fill buffers
-    store64(ver + DRM_VER_NAME_LEN, name_len);
-    store64(ver + DRM_VER_NAME_PTR, name_buf);
-    store64(ver + DRM_VER_DATE_LEN, date_len);
-    store64(ver + DRM_VER_DATE_PTR, date_buf);
-    store64(ver + DRM_VER_DESC_LEN, desc_len);
-    store64(ver + DRM_VER_DESC_PTR, desc_buf);
+    store64(&ver + DRM_VER_NAME_LEN, name_len);
+    store64(&ver + DRM_VER_NAME_PTR, name_buf);
+    store64(&ver + DRM_VER_DATE_LEN, date_len);
+    store64(&ver + DRM_VER_DATE_PTR, date_buf);
+    store64(&ver + DRM_VER_DESC_LEN, desc_len);
+    store64(&ver + DRM_VER_DESC_PTR, desc_buf);
 
-    ret = _drm_ioctl(fd, DRM_IOCTL_VERSION, ver);
+    ret = _drm_ioctl(fd, DRM_IOCTL_VERSION, &ver);
     if (ret < 0) {
-        return drm_err_syscall_failed(0 - ret, "DRM_IOCTL_VERSION (fill) failed");
+        free_via(al, info);
+        return _drm_err_a(al, DRM_ERR_SYSCALL_FAILED, 0 - ret, "DRM_IOCTL_VERSION (fill) failed");
     }
 
-    var major = load32(ver + DRM_VER_MAJOR);
-    var minor = load32(ver + DRM_VER_MINOR);
-    var patch = load32(ver + DRM_VER_PATCH);
-
-    var info = drm_verinfo_new(major, minor, patch, name_buf, date_buf, desc_buf);
+    drm_verinfo_set_major(info, load32(&ver + DRM_VER_MAJOR));
+    drm_verinfo_set_minor(info, load32(&ver + DRM_VER_MINOR));
+    drm_verinfo_set_patch(info, load32(&ver + DRM_VER_PATCH));
+    drm_verinfo_set_name(info, name_buf);
+    drm_verinfo_set_date(info, date_buf);
+    drm_verinfo_set_desc(info, desc_buf);
     return Ok(info);
     #endif
 }
@@ -402,33 +479,272 @@ fn _drm_cap_absent(errno): i64 {
 # cap: one of the DRM_CAP_* constants.
 # Returns Result: Ok(value), Ok(0) if the driver has no such capability, or Err.
 fn drm_get_capability(fd, cap): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("DRM capability ioctl (no DRM subsystem)");
+    return drm_get_capability_a(default_alloc(), fd, cap);
+}
+
+# drm_get_capability with an Err's message from Allocator `al`. An Ok takes no memory in
+# either form.
+fn drm_get_capability_a(al, fd, cap): i64 {
+    #ifndef CYRIUS_TARGET_LINUX
+    return _drm_err_a(al, DRM_ERR_NOT_SUPPORTED, ENOSYS, "DRM capability ioctl (no DRM subsystem)");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     # DrmGetCap struct: { capability: u64, value: u64 } = 16 bytes
-    var getcap = alloc(16);
-    store64(getcap, cap);
-    store64(getcap + 8, 0);
+    var getcap[16];
+    store64(&getcap, cap);
+    store64(&getcap + 8, 0);
 
-    var ret = _drm_ioctl(fd, DRM_IOCTL_GET_CAP, getcap);
+    var ret = _drm_ioctl(fd, DRM_IOCTL_GET_CAP, &getcap);
     if (ret < 0) {
-        var errno = 0 - ret;
-        if (_drm_cap_absent(errno) == 1) { return Ok(0); }
-        return drm_err_syscall_failed(errno, "DRM_IOCTL_GET_CAP failed");
+        if (_drm_cap_absent(0 - ret) == 1) { return Ok(0); }
+        return _drm_err_a(al, DRM_ERR_SYSCALL_FAILED, 0 - ret, "DRM_IOCTL_GET_CAP failed");
     }
-
-    var value = load64(getcap + 8);
-    return Ok(value);
+    return Ok(load64(&getcap + 8));
     #endif
 }
 
 # Check if device supports dumb buffers.
 # Returns Result: Ok(1) or Ok(0).
 fn drm_supports_dumb_buffer(fd): i64 {
-    var res_t, res_v = drm_get_capability(fd, DRM_CAP_DUMB_BUFFER);
+    return drm_supports_dumb_buffer_a(default_alloc(), fd);
+}
+
+# drm_supports_dumb_buffer with an Err's message from Allocator `al`.
+fn drm_supports_dumb_buffer_a(al, fd): i64 {
+    var res_t, res_v = drm_get_capability_a(al, fd, DRM_CAP_DUMB_BUFFER);
     if (is_err_result(res_t) == 1) { return Err(res_v); }
     var val = res_v;
     if (val != 0) { return Ok(1); }
     return Ok(0);
+}
+
+# ================================================================
+# Query connectors and their modes
+# ================================================================
+
+# A display mode, laid out as the kernel's struct drm_mode_modeinfo, 68 bytes with the 32 of
+# its name, which drm_modeinfo_name returns. clock is in kHz, vrefresh in Hz, `type` holds
+# DRM_MODEINFO_PREFERRED among its bits.
+#derive(accessors)
+struct drm_modeinfo {
+    clock: u32;
+    hdisplay: u16; hsync_start: u16; hsync_end: u16; htotal: u16; hskew: u16;
+    vdisplay: u16; vsync_start: u16; vsync_end: u16; vtotal: u16; vscan: u16;
+    vrefresh: u32;
+    flags: u32;
+    type: u32;
+}
+
+enum DrmModeinfo {
+    DRM_MODEINFO_SIZE = 68;
+    DRM_MODEINFO_NAME_LEN = 32;
+    DRM_MODEINFO_PREFERRED = 8;     # the display's own choice, DRM_MODE_TYPE_PREFERRED
+}
+
+# The mode's name, such as "1920x1080", a cstring inside the mode.
+fn drm_modeinfo_name(m): i64 {
+    return m + sizeof(drm_modeinfo);
+}
+
+# One connector. `type` is a DRM_CONN_* and `status` DRM_CONNECTED, DRM_DISCONNECTED or
+# DRM_CONN_STATUS_UNKNOWN. mm_width and mm_height are the display's size, 0 when it gives none.
+# `modes` is `mode_count` modes on end: read them with drm_conninfo_mode.
+#derive(accessors)
+struct drm_conninfo { id; type; type_id; status; mm_width; mm_height; mode_count; modes; }
+
+# Mode `i` of a connector, a drm_modeinfo, or 0 past its last. In the kernel's order, the
+# preferred one first when the display names one.
+fn drm_conninfo_mode(c, i): i64 {
+    if (i < 0) { return 0; }
+    if (i >= drm_conninfo_mode_count(c)) { return 0; }
+    return drm_conninfo_modes(c) + i * DRM_MODEINFO_SIZE;
+}
+
+# The first mode the display marks as preferred, or 0 if it marks none.
+fn drm_conninfo_preferred_mode(c): i64 {
+    var i = 0;
+    var m = drm_conninfo_mode(c, 0);
+    while (m != 0) {
+        if ((drm_modeinfo_type(m) & DRM_MODEINFO_PREFERRED) != 0) { return m; }
+        i = i + 1;
+        m = drm_conninfo_mode(c, i);
+    }
+    return 0;
+}
+
+# A connector type's name as the kernel spells it. With "-" and the type_id it is the
+# connector's own name, DP-1, as in /sys/class/drm.
+fn drm_connector_type_str(type): i64 {
+    if (type == DRM_CONN_VGA) { return "VGA"; }
+    if (type == DRM_CONN_DVII) { return "DVI-I"; }
+    if (type == DRM_CONN_DVID) { return "DVI-D"; }
+    if (type == DRM_CONN_DVIA) { return "DVI-A"; }
+    if (type == DRM_CONN_COMPOSITE) { return "Composite"; }
+    if (type == DRM_CONN_SVIDEO) { return "SVIDEO"; }
+    if (type == DRM_CONN_LVDS) { return "LVDS"; }
+    if (type == DRM_CONN_COMPONENT) { return "Component"; }
+    if (type == DRM_CONN_DIN) { return "DIN"; }
+    if (type == DRM_CONN_DISPLAYPORT) { return "DP"; }
+    if (type == DRM_CONN_HDMIA) { return "HDMI-A"; }
+    if (type == DRM_CONN_HDMIB) { return "HDMI-B"; }
+    if (type == DRM_CONN_TV) { return "TV"; }
+    if (type == DRM_CONN_EDP) { return "eDP"; }
+    if (type == DRM_CONN_VIRTUAL) { return "Virtual"; }
+    if (type == DRM_CONN_DSI) { return "DSI"; }
+    if (type == DRM_CONN_DPI) { return "DPI"; }
+    if (type == DRM_CONN_WRITEBACK) { return "Writeback"; }
+    if (type == DRM_CONN_SPI) { return "SPI"; }
+    if (type == DRM_CONN_USB) { return "USB"; }
+    return "Unknown";
+}
+
+# struct drm_mode_card_res, 64 bytes.
+struct _drm_card_res {
+    fb_ids: u64; crtc_ids: u64; connector_ids: u64; encoder_ids: u64;
+    count_fbs: u32; count_crtcs: u32; count_connectors: u32; count_encoders: u32;
+    min_width: u32; max_width: u32; min_height: u32; max_height: u32;
+}
+
+# struct drm_mode_get_connector, 80 bytes.
+struct _drm_get_connector {
+    encoders: u64; modes: u64; props: u64; prop_values: u64;
+    count_modes: u32; count_props: u32; count_encoders: u32;
+    encoder_id: u32; connector_id: u32; connector_type: u32; connector_type_id: u32;
+    connection: u32; mm_width: u32; mm_height: u32; subpixel: u32; pad: u32;
+}
+
+# Before cyrius 6.7.10 a narrow field took 8 bytes in a struct like these, and the kernel's
+# answers would be read from the wrong places. Such a build stops here.
+#assert sizeof(_drm_get_connector) == 80, "agnodrm needs cyrius 6.7.10 or newer, for packed struct fields";
+#assert sizeof(_drm_card_res) == 64, "agnodrm needs cyrius 6.7.10 or newer, for packed struct fields";
+#assert sizeof(drm_modeinfo) == 36, "agnodrm needs cyrius 6.7.10 or newer, for packed struct fields";
+
+# How many connectors one device may have, and modes one connector. The kernel numbers a
+# device's connectors in a 32-bit mask. More than either is refused, not cut.
+enum DrmConnLimit {
+    DRM_CONNECTORS_MAX = 256;
+    DRM_MODES_FIRST = 64;
+    DRM_MODES_MAX = 4096;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# Store the ids of the device's connectors, u32 each, at `ids`, which holds
+# DRM_CONNECTORS_MAX. Returns their number or a negative errno. The room is given up front,
+# so there is no second call for a connector to appear before.
+fn _drm_connector_ids(fd, ids): i64 {
+    var res: _drm_card_res;
+    memset(&res, 0, sizeof(_drm_card_res));
+    res.connector_ids = ids;
+    res.count_connectors = DRM_CONNECTORS_MAX;
+    var ret = _drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res);
+    if (ret < 0) { return ret; }
+    if (res.count_connectors > DRM_CONNECTORS_MAX) { return 0 - EOVERFLOW; }
+    return res.count_connectors;
+}
+
+# Read connector `id` into `req`, its modes into the scratch buffer at room[0], which holds
+# room[1] modes and grows until they fit: the kernel copies all of them or none.
+# Returns 0 or a negative errno.
+fn _drm_read_connector(fd, id, req: *_drm_get_connector, room): i64 {
+    while (1 == 1) {
+        memset(req, 0, sizeof(_drm_get_connector));
+        req.connector_id = id;
+        req.modes = load64(room);
+        # Never 0. From the DRM master that asks the kernel to probe the connector first, which
+        # is slow and can disturb a display.
+        req.count_modes = load64(room + 8);
+        var ret = _drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, req);
+        if (ret < 0) { return ret; }
+        var n = req.count_modes;
+        if (n <= load64(room + 8)) { return 0; }
+        if (n > DRM_MODES_MAX) { return 0 - EOVERFLOW; }
+        _agnodrm_scratch_free(load64(room), load64(room + 8) * DRM_MODEINFO_SIZE);
+        store64(room + 8, n);
+        store64(room, _agnodrm_scratch_new(n * DRM_MODEINFO_SIZE));
+        if (load64(room) == 0) { return 0 - ENOMEM; }
+    }
+    return 0;
+}
+
+# A drm_conninfo from `req` and its modes, one block from `al`, or 0 with no memory for it.
+fn _drm_conninfo_build(al, req: *_drm_get_connector): i64 {
+    var n = req.count_modes;
+    var c = alloc_via(al, sizeof(drm_conninfo) + n * DRM_MODEINFO_SIZE);
+    if (c == 0) { return 0; }
+    var modes = c + sizeof(drm_conninfo);
+    drm_conninfo_set_id(c, req.connector_id);
+    drm_conninfo_set_type(c, req.connector_type);
+    drm_conninfo_set_type_id(c, req.connector_type_id);
+    drm_conninfo_set_status(c, req.connection);
+    drm_conninfo_set_mm_width(c, req.mm_width);
+    drm_conninfo_set_mm_height(c, req.mm_height);
+    drm_conninfo_set_mode_count(c, n);
+    drm_conninfo_set_modes(c, modes);
+    memcpy(modes, req.modes, n * DRM_MODEINFO_SIZE);
+    # The kernel ends each name. A caller reads it as a cstring, so it is not left to that.
+    var i = 0;
+    while (i < n) {
+        i = i + 1;
+        store8(modes + i * DRM_MODEINFO_SIZE - 1, 0);
+    }
+    return c;
+}
+#endif
+
+# List a device's connectors with the modes of each. `fd` is an open card node: a render node
+# has no connectors to ask about and answers EACCES.
+# result_arr: pre-allocated array of drm_conninfo pointers.
+# max_connectors: capacity of result_arr. A count equal to it may mean there are more.
+#
+# Read only. It takes no DRM master, sets no mode, and never asks the kernel to probe a
+# display, so status and modes are what the kernel last detected.
+# Returns Result: Ok(count), Ok(0) if the driver sets no modes, or Err. A connector that goes
+# between the listing and the reading, as a DisplayPort hub's do, is left out.
+fn drm_list_connectors(fd, result_arr, max_connectors): i64 {
+    return drm_list_connectors_a(default_alloc(), fd, result_arr, max_connectors);
+}
+
+# drm_list_connectors from Allocator `al`: each connector is one block, its modes included,
+# which begins at the drm_conninfo.
+fn drm_list_connectors_a(al, fd, result_arr, max_connectors): i64 {
+    #ifndef CYRIUS_TARGET_LINUX
+    return _drm_err_a(al, DRM_ERR_NOT_SUPPORTED, ENOSYS, "DRM connector query (no DRM subsystem)");
+    #endif
+    #ifdef CYRIUS_TARGET_LINUX
+    if (_agnodrm_out_ok(result_arr, max_connectors) != 1) {
+        return _drm_err_a(al, DRM_ERR_INVALID_ARGUMENT, EINVAL, "result array is null or max_connectors is negative");
+    }
+    var ids[1024];      # DRM_CONNECTORS_MAX u32
+    var n = _drm_connector_ids(fd, &ids);
+    if (n == 0 - EOPNOTSUPP) { return Ok(0); }
+    if (n < 0) {
+        return _drm_err_a(al, DRM_ERR_SYSCALL_FAILED, 0 - n, "DRM_IOCTL_MODE_GETRESOURCES failed");
+    }
+
+    var req: _drm_get_connector;
+    var room: i64[2];
+    store64(&room + 8, DRM_MODES_FIRST);
+    store64(&room, _agnodrm_scratch_new(DRM_MODES_FIRST * DRM_MODEINFO_SIZE));
+    if (load64(&room) == 0) { return _drm_err_a(al, DRM_ERR_IO, ENOMEM, "no memory to read a connector"); }
+    var count = 0;
+    var i = 0;
+    var ret = 0;
+    while (i < n && count < max_connectors) {
+        ret = _drm_read_connector(fd, load32(&ids + i * 4), &req, &room);
+        i = i + 1;
+        if (ret == 0 - ENOENT) { ret = 0; continue; }
+        if (ret < 0) { break; }
+        var c = _drm_conninfo_build(al, &req);
+        if (c == 0) { ret = 0 - ENOMEM; break; }
+        store64(result_arr + count * 8, c);
+        count = count + 1;
+    }
+    _agnodrm_scratch_free(load64(&room), load64(&room + 8) * DRM_MODEINFO_SIZE);
+    if (ret < 0) {
+        _drm_free_list(al, result_arr, count);
+        if (ret == 0 - ENOMEM) { return _drm_err_a(al, DRM_ERR_IO, ENOMEM, "no memory for the connectors"); }
+        return _drm_err_a(al, DRM_ERR_SYSCALL_FAILED, 0 - ret, "DRM_IOCTL_MODE_GETCONNECTOR failed");
+    }
+    return Ok(count);
+    #endif
 }

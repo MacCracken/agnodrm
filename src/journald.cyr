@@ -209,10 +209,8 @@ fn _journald_build_argv(filter): i64 {
 # Send structured log message to journald via unix socket
 # ================================================================
 
-# Build a sockaddr_un pointing to /run/systemd/journal/socket.
-# Returns pointer to the struct (110 bytes).
-fn journald_make_sockaddr(): i64 {
-    var sa = alloc(SOCKADDR_UN_SIZE);
+# Fill the SOCKADDR_UN_SIZE bytes at `sa` with /run/systemd/journal/socket's address.
+fn _journald_fill_sockaddr(sa): i64 {
     memset(sa, 0, SOCKADDR_UN_SIZE);
     store16(sa, AF_UNIX);  # sa_family = AF_UNIX
     # Copy socket path starting at offset 2
@@ -221,16 +219,15 @@ fn journald_make_sockaddr(): i64 {
     var plen = strlen(path);
     if (plen > SOCKADDR_UN_SIZE - 3) { plen = SOCKADDR_UN_SIZE - 3; }
     memcpy(sa + 2, path, plen);
-    return sa;
+    return 0;
 }
 
-# The address, built once: a per-line alloc would grow the heap for as long as the
-# process logs. Two threads racing here build the same bytes twice, which is harmless.
-var _journald_sa = 0;
-
-fn _journald_sockaddr(): i64 {
-    if (_journald_sa == 0) { _journald_sa = journald_make_sockaddr(); }
-    return _journald_sa;
+# Build a sockaddr_un pointing to /run/systemd/journal/socket.
+# Returns pointer to the struct (110 bytes), on the heap for good.
+fn journald_make_sockaddr(): i64 {
+    var sa = alloc(SOCKADDR_UN_SIZE);
+    _journald_fill_sockaddr(sa);
+    return sa;
 }
 
 # Copy `n` bytes to buf + pos unless `buf` is 0, which only measures. Returns the new pos.
@@ -337,14 +334,14 @@ fn _journald_too_big(ret): i64 {
     return ret == (0 - EAGAIN);
 }
 
-#ifndef CYRIUS_TARGET_AGNOS
+#ifdef CYRIUS_TARGET_LINUX
 # Hand journald `len` bytes at `buf` as a sealed memfd, the protocol's form for an entry
 # that does not fit a datagram: the same bytes, and a datagram holding nothing but the fd.
 # All four seals, so journald can map it instead of copying it, and so nobody can change
 # it under the mapping. With vm.memfd_noexec=2 a memfd has to ask for MFD_NOEXEC_SEAL, and
 # a kernel before 6.3 refuses that flag, so it asks first and falls back.
-# Returns 0 or above on success, or a negative errno.
-fn _journald_send_memfd(sock, buf, len): i64 {
+# `sa` is the journal's address. Returns 0 or above on success, or a negative errno.
+fn _journald_send_memfd(sock, sa, buf, len): i64 {
     var ctl[24];
     var msg[56];
     var mfd = sys_memfd_create("journal-data", JOURNAL_MFD_FLAGS | JOURNAL_MFD_NOEXEC);
@@ -359,7 +356,7 @@ fn _journald_send_memfd(sock, buf, len): i64 {
         store32(&ctl + 12, JOURNAL_SCM_RIGHTS);
         store32(&ctl + 16, mfd);
         memset(&msg, 0, JOURNAL_MSGHDR_SIZE);
-        store64(&msg, _journald_sockaddr());
+        store64(&msg, sa);
         store32(&msg + 8, SOCKADDR_UN_SIZE);
         store64(&msg + 32, &ctl);
         store64(&msg + 40, JOURNAL_CMSG_SPACE);
@@ -373,10 +370,10 @@ fn _journald_send_memfd(sock, buf, len): i64 {
 # Check, lay out and send one entry. The buffer is scratch: from alloc(), every line
 # logged would stay in the heap for good, 442 MiB per million (audit F-40).
 fn _journald_deliver(message, priority, identifier, fields_keys, fields_vals): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("journald send (use sakshi on agnos)");
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("journald send (no systemd journal; agnos logs through sakshi)");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (message == 0) {
         return drm_err_invalid_argument("journal message cannot be null");
     }
@@ -399,9 +396,12 @@ fn _journald_deliver(message, priority, identifier, fields_keys, fields_vals): i
         return drm_err_syscall_failed(0 - fd, "failed to create unix socket");
     }
 
-    # sendto(fd, buf, len, flags, dest_addr, addrlen)
-    var ret = sys_sendto(fd, buf, len, 0, _journald_sockaddr(), SOCKADDR_UN_SIZE);
-    if (_journald_too_big(ret) == 1) { ret = _journald_send_memfd(fd, buf, len); }
+    # sendto(fd, buf, len, flags, dest_addr, addrlen). The address is built here for each
+    # entry: kept on the heap, it would go back with a caller's allocation scope.
+    var sa[SOCKADDR_UN_SIZE];
+    _journald_fill_sockaddr(&sa);
+    var ret = sys_sendto(fd, buf, len, 0, &sa, SOCKADDR_UN_SIZE);
+    if (_journald_too_big(ret) == 1) { ret = _journald_send_memfd(fd, &sa, buf, len); }
     sys_close(fd);
     _agnodrm_scratch_free(buf, len);
     if (ret < 0) {
@@ -425,13 +425,11 @@ fn _journald_deliver(message, priority, identifier, fields_keys, fields_vals): i
 #
 # Returns Result: Ok(0) on success, Err on failure.
 fn journald_send(message, priority, identifier): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    # agnos has no systemd-journald AF_UNIX socket — it logs via sakshi, not
-    # journald. The send path targets the Linux journal socket; not supported
-    # on agnos. (See the journald Linux-eccentric deferral.)
-    return drm_err_not_supported("journald send (use sakshi on agnos)");
+    #ifndef CYRIUS_TARGET_LINUX
+    # The journal is systemd's, so Linux's. agnos logs through sakshi.
+    return drm_err_not_supported("journald send (no systemd journal; agnos logs through sakshi)");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     return _journald_deliver(message, priority, identifier, 0, 0);
     #endif
 }
@@ -443,13 +441,11 @@ fn journald_send(message, priority, identifier): i64 {
 # value is skipped.
 # Returns Result: Ok(0) or Err.
 fn journald_send_fields(message, priority, identifier, fields_keys, fields_vals): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    # agnos has no systemd-journald AF_UNIX socket — it logs via sakshi, not
-    # journald. The send path targets the Linux journal socket; not supported
-    # on agnos. (See the journald Linux-eccentric deferral.)
-    return drm_err_not_supported("journald send (use sakshi on agnos)");
+    #ifndef CYRIUS_TARGET_LINUX
+    # The journal is systemd's, so Linux's. agnos logs through sakshi.
+    return drm_err_not_supported("journald send (no systemd journal; agnos logs through sakshi)");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     return _journald_deliver(message, priority, identifier, fields_keys, fields_vals);
     #endif
 }
@@ -656,13 +652,10 @@ fn _journald_parse_output(buf, n): i64 {
 # measures silence, not total time, and restarts for each larger buffer, so output that
 # trickles in is bounded by JOURNAL_QUERY_MAX instead. The process's deadline is put back.
 fn journald_query(filter): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    # agnos has no journalctl subprocess and no systemd journal to query — the
-    # journal is a Linux systemd facility; agnos records via sakshi. Not
-    # supported here. (See the journald Linux-eccentric deferral.)
-    return drm_err_not_supported("journald query (no journalctl on agnos)");
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("journald query (no journalctl)");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (filter == 0) { return drm_err_invalid_argument("journal filter is null"); }
     var args = _journald_build_argv(filter);
     if (_journald_tool != 0) { vec_set(args, 0, _journald_tool); }
@@ -672,15 +665,15 @@ fn journald_query(filter): i64 {
     # --grep, 1 cannot tell no match from a bad regex; those read as empty.
     # A full buffer proves nothing: the reader closed the pipe, so journalctl with more
     # to say dies of SIGPIPE. That capture is thrown away and run again.
-    var status = alloc(16);
+    var status[16];
     var cap = JOURNAL_QUERY_CHUNK;
     while (cap <= JOURNAL_QUERY_MAX) {
         var buf = _agnodrm_scratch_new(cap);
         if (buf == 0) { return drm_err_io(ENOMEM, "no memory for journalctl output"); }
         var outer = _agnodrm_deadline_begin(JOURNAL_QUERY_DEADLINE_MS);
-        var nbytes = exec_capture_status(args, buf, cap, status);
+        var nbytes = exec_capture_status(args, buf, cap, &status);
         _agnodrm_deadline_end(outer);
-        if (load64(status) == (0 - 2)) {  # exec_capture_status's mark for a deadline kill
+        if (load64(&status) == (0 - 2)) {  # exec_capture_status's mark for a deadline kill
             _agnodrm_scratch_free(buf, cap);
             return drm_err_io(ETIMEDOUT, "journalctl ran past its deadline");
         }
@@ -689,7 +682,7 @@ fn journald_query(filter): i64 {
             return drm_err_unknown("failed to execute journalctl");
         }
         if (nbytes < cap) {
-            var code = load64(status);
+            var code = load64(&status);
             var failed = code != 0;
             if (code == 1) {
                 if (journald_filter_grep(filter) != 0) { failed = 0; }

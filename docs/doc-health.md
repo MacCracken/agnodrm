@@ -6,14 +6,21 @@ type: state
 
 # Documentation Health — agnodrm
 
-> **Last refresh**: 2026-11-05 (SECURITY-NOTES and the audit set, at the 1.7.2 P(-1); the issue ledger at the 1.6.3 pin bump; the rest last audited 2026-06-19 for the 1.4.4 decomposition) | **Refresh cadence**: when docs are touched, update the affected row.
+> **Last refresh**: 2026-12-24 (the issue ledger and the docs named under 1.9.0 below; before that, 2026-11-05: SECURITY-NOTES and the audit set, at the 1.7.2 P(-1); the issue ledger at the 1.6.3 pin bump; the rest last audited 2026-06-19 for the 1.4.4 decomposition) | **Refresh cadence**: when docs are touched, update the affected row.
 > **Scope**: This repo only (`agnodrm`, formerly `agnosys`) — root-level files (README, CHANGELOG, CLAUDE.md, etc.) plus the entire `docs/` tree. Cross-repo cyrius pin/version drift lives in [`development/state.md`](development/state.md), not here.
 
-This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change. Agnodrm is the AGNOS device / DRM model (renamed from agnosys at 1.4.4); device-access docs propagate to ai-hwaccel / mabda, so doc currency carries weight. The doc surface is moderate (~34 files) and most are load-bearing.
+This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change. Agnodrm is the AGNOS device / DRM model (renamed from agnosys at 1.4.4); device-access docs propagate to soorat, and are meant for ai-hwaccel / mabda, so doc currency carries weight. The doc surface is moderate (~34 files) and most are load-bearing.
 
 Pattern lifted from the agnostik ledger ([`agnostik/docs/doc-health.md`](https://github.com/MacCracken/agnostik/blob/main/docs/doc-health.md)) — same buckets, agnodrm-shaped tiers.
 
 ---
+
+## 2026-12-24 — the first consumer (1.9.0)
+
+Every page that said nothing consumes this library, that Windows and macOS are not supported, or that DRM is two ioctls was
+corrected: `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CLAUDE.md`, `docs/SECURITY-NOTES.md`, `docs/architecture/overview.md`,
+`development/state.md` and `development/roadmap.md`. `docs/architecture/002-platform-matrix.md` was rewritten. The tiers below still
+carry the 1.2.1 inventory for files this pass did not touch.
 
 ## 2026-11-05 — rewritten from the code (1.8.0)
 
@@ -147,14 +154,13 @@ Next review slot: at v1.3.0 cut (paired with the next audit pass), or earlier if
 
 Active issues sit at the top level; resolved issues move to `archive/` when the upstream fix lands and a workaround is no longer needed. Per the agnosys agent's "don't pile on cyrius bug reports" rule, **active issues here are passive trackers** for upstream-blocked slots, not fresh tickets pushed to the cyrius bug tracker.
 
-### Active (2)
+### Active (1)
 
 | File | Filed | Status | Notes |
 |---|---|---|---|
-| `2026-10-07-committed-qemu-core-dumps.md` | 2026-10-07 | 🟠 Open | Four tracked `qemu_repro_*.core` files (~38 MB) ship in every tag since 1.1.12. `.gitignore` already covers them; they need a `git rm` and a release. |
-| `2026-05-09-cyrius-derive-serialize-cstring.md` | 2026-05-09 | 🟠 Open — passive | `#derive(Serialize)` still has no cstring field type at 6.6.20 (re-verified at 1.6.3), and any Serialize derive now also needs bayan. The 2 remaining hand-rolled `_to_json` fns stay. |
+| `2026-11-15-syscall-result-helpers-collide-with-sigil.md` | 2026-11-15 | 🟡 Open until 2.0.0 | Three deprecated names are also sigil's. Prefixed names and `AGNODRM_PREFIXED_ONLY` since 1.9.0; removing the old ones breaks a caller. |
 
-### Archived (16)
+### Archived (21)
 
 | File | Resolved | Notes |
 |---|---|---|
@@ -174,17 +180,11 @@ Active issues sit at the top level; resolved issues move to `archive/` when the 
 | `archive/2026-06-18-agnos-cross-target-abi-slant.md` | 1.6.2 | 31 sites: 18 moved out (1.4.4), 12 gated (1.4.6 / 1.5.0), 1 no-op; agnos API-probe build gate added. |
 | `archive/2026-09-22-cyrius-defer-skipped-on-result-return.md` | 1.6.3 (cyrius 6.6.7) | Fixed upstream; agnodrm keeps explicit releases until the consumer floor reaches 6.6.7. |
 | `archive/2026-09-22-cyrius-aarch64-undefined-fn-silent.md` | 1.6.3 (cyrius 6.6.9) | Undefined tail calls refused and `#deprecated` printed on aarch64. |
-
----|---|---|
-| `archive/2026-05-01-sys-stat-x86-portability.md` | 1.1.4 (cyrius 5.9.20) | sys_stat now in both arch peer files. |
-| `archive/2026-05-06-cyrius-api-surface-derive-blind.md` | 1.0.13 (cyrius 5.9.13) | --scope=project + --snapshot=PATH flags. |
-| `archive/2026-05-06-cyrius-ct-eq-bytes-stdlib.md` | 1.1.3 (cyrius 5.9.18) | ct_eq_bytes shipped in lib/ct.cyr. |
-| `archive/2026-05-06-cyrius-derive-accessors-32-struct-cap.md` | 1.0.11 (cyrius 5.9.7) | derive struct cap lifted. |
-| `archive/2026-05-06-cyrius-match-coverage-fn-name-dependent.md` | 1.1.6 (cyrius 5.9.25) | hash-bucket dispatch fixed. |
-| `archive/2026-05-07-cyrius-aarch64-sub-8-byte-struct-load.md` | 1.1.10 (cyrius 5.9.27) | aarch64 backend implements sub-8-byte loads. |
-| `archive/2026-05-07-cyrius-derive-serialize-incomplete.md` | 1.1.12 (lib-shadow root cause; cyrius 5.10.6+) | The big one — agnosys-side ./lib/ shadow misdiagnosis arc. |
-| `archive/2026-05-08-cyrius-derive-multi-stacking.md` | cyrius 5.10.14 | Stacked `#derive` directives now honored. |
-| `archive/2026-05-09-cyrius-api-surface-putc-brace-desync.md` | cyrius 5.10.16 | api-surface scanner tokenizes numeric literals. |
+| `archive/2026-10-07-committed-qemu-core-dumps.md` | 1.7.3 | The four tracked core files are gone. |
+| `archive/2026-05-09-cyrius-derive-serialize-cstring.md` | 1.9.0 (cyrius 6.7.23) | Both serializers are derived. |
+| `archive/2026-11-15-connector-mode-and-render-node-queries.md` | 1.9.0 | `drm_list_connectors` and `drm_list_render_nodes`. |
+| `archive/2026-12-03-core-bundle-does-not-compile-off-linux.md` | 1.9.0 | Both bundles build for Windows, and what needs Linux is refused there and on macOS. |
+| `archive/2026-12-03-queries-allocate-from-the-bump-heap-and-never-free.md` | 1.9.0 | An `_a` form of every DRM query. |
 
 ---
 
@@ -209,7 +209,7 @@ None outstanding for the 1.2.1 cut. This section will repopulate when:
 
 ## In-flight (blocked, not stale)
 
-- The 3 active issue tickets (Tier 7) are the in-flight blockers. They are *blocked on upstream cyrius schedule*, not on agnosys-side action. Agnosys-side mitigation paths are documented in each ticket; no follow-up action is owed unless one unblocks.
+- One issue ticket (Tier 7) is open. It waits on 2.0.0, when a public name may be removed, and not on another repo.
 
 ---
 

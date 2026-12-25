@@ -7,10 +7,10 @@
 
 ## Summary
 
-- Total public functions: **331**
+- Total public functions: **393**
 - Modules: **10**
 - 1.0 baseline (frozen): 556 fns
-- Post-1.0 additions (V1.1 + V1.2 cycles): -225 fns
+- Post-1.0 additions (V1.1 + V1.2 cycles): -163 fns
 - Outliers (fns lacking module prefix): 0
 
 
@@ -32,7 +32,7 @@
 - `bootloader_config_set_type(arg1, arg2)` → (no behavioral docs)
 - `bootloader_config_timeout(arg)` → (no behavioral docs)
 - `bootloader_config_type(arg)` → (no behavioral docs)
-- `bootloader_danger_reset()` → (no behavioral docs)
+- `bootloader_danger_reset()` → Forget the denylist; the next check builds it again.
 - `bootloader_detect()` → Detect the installed bootloader by probing well-known paths: systemd-boot under each place an ESP...
 - `bootloader_entry_boot_kind(arg)` → What an entry names to boot, by systemd-boot's rule: exactly one of linux, efi, uki and uki-url. ...
 - `bootloader_entry_efi(arg)` → (no behavioral docs)
@@ -72,11 +72,68 @@
 ### `drm` (src/drm.cyr)
 
 - `drm_close(arg)` → Close a DRM device fd. Returns 0 or a negative errno, so a double close shows.
+- `drm_connector_type_str(arg)` → A connector type's name as the kernel spells it. With "-" and the type_id it is the connector's o...
+- `drm_conninfo_id(arg)` → (no behavioral docs)
+- `drm_conninfo_mm_height(arg)` → (no behavioral docs)
+- `drm_conninfo_mm_width(arg)` → (no behavioral docs)
+- `drm_conninfo_mode(arg1, arg2)` → Mode `i` of a connector, a drm_modeinfo, or 0 past its last. In the kernel's order, the preferred...
+- `drm_conninfo_mode_count(arg)` → (no behavioral docs)
+- `drm_conninfo_modes(arg)` → (no behavioral docs)
+- `drm_conninfo_preferred_mode(arg)` → The first mode the display marks as preferred, or 0 if it marks none.
+- `drm_conninfo_set_id(arg1, arg2)` → (no behavioral docs)
+- `drm_conninfo_set_mm_height(arg1, arg2)` → (no behavioral docs)
+- `drm_conninfo_set_mm_width(arg1, arg2)` → (no behavioral docs)
+- `drm_conninfo_set_mode_count(arg1, arg2)` → (no behavioral docs)
+- `drm_conninfo_set_modes(arg1, arg2)` → (no behavioral docs)
+- `drm_conninfo_set_status(arg1, arg2)` → (no behavioral docs)
+- `drm_conninfo_set_type(arg1, arg2)` → (no behavioral docs)
+- `drm_conninfo_set_type_id(arg1, arg2)` → (no behavioral docs)
+- `drm_conninfo_status(arg)` → (no behavioral docs)
+- `drm_conninfo_type(arg)` → (no behavioral docs)
+- `drm_conninfo_type_id(arg)` → (no behavioral docs)
 - `drm_get_capability(arg1, arg2)` → Query a DRM capability value for an open device fd. cap: one of the DRM_CAP_* constants. Returns ...
+- `drm_get_capability_a(arg1, arg2, arg3)` → drm_get_capability with an Err's message from Allocator `al`. An Ok takes no memory in either form.
 - `drm_get_driver_version(arg)` → Get the DRM driver version for an open device fd. Returns Result: Ok(drm_verinfo_ptr) or Err.
+- `drm_get_driver_version_a(arg1, arg2)` → drm_get_driver_version from Allocator `al`: the drm_verinfo and its three strings are one block, ...
+- `drm_list_connectors(arg1, arg2, arg3)` → List a device's connectors with the modes of each. `fd` is an open card node: a render node has n...
+- `drm_list_connectors_a(arg1, arg2, arg3, arg4)` → drm_list_connectors from Allocator `al`: each connector is one block, its modes included, which b...
 - `drm_list_devices(arg1, arg2)` → List DRM card device paths under /dev/dri/. result_arr: pre-allocated array of string pointers. m...
+- `drm_list_devices_a(arg1, arg2, arg3)` → drm_list_devices with each path from Allocator `al`.
+- `drm_list_render_nodes(arg1, arg2)` → List DRM render node paths, /dev/dri/renderD*, as drm_list_devices lists cards. A render node ans...
+- `drm_list_render_nodes_a(arg1, arg2, arg3)` → drm_list_render_nodes with each path from Allocator `al`.
+- `drm_modeinfo_clock(arg)` → (no behavioral docs)
+- `drm_modeinfo_flags(arg)` → (no behavioral docs)
+- `drm_modeinfo_hdisplay(arg)` → (no behavioral docs)
+- `drm_modeinfo_hskew(arg)` → (no behavioral docs)
+- `drm_modeinfo_hsync_end(arg)` → (no behavioral docs)
+- `drm_modeinfo_hsync_start(arg)` → (no behavioral docs)
+- `drm_modeinfo_htotal(arg)` → (no behavioral docs)
+- `drm_modeinfo_name(arg)` → The mode's name, such as "1920x1080", a cstring inside the mode.
+- `drm_modeinfo_set_clock(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_flags(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_hdisplay(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_hskew(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_hsync_end(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_hsync_start(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_htotal(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_type(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_vdisplay(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_vrefresh(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_vscan(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_vsync_end(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_vsync_start(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_set_vtotal(arg1, arg2)` → (no behavioral docs)
+- `drm_modeinfo_type(arg)` → (no behavioral docs)
+- `drm_modeinfo_vdisplay(arg)` → (no behavioral docs)
+- `drm_modeinfo_vrefresh(arg)` → (no behavioral docs)
+- `drm_modeinfo_vscan(arg)` → (no behavioral docs)
+- `drm_modeinfo_vsync_end(arg)` → (no behavioral docs)
+- `drm_modeinfo_vsync_start(arg)` → (no behavioral docs)
+- `drm_modeinfo_vtotal(arg)` → (no behavioral docs)
 - `drm_open(arg)` → Open a DRM device by path. Returns Result: Ok(fd) or Err. Anything that is not a DRM device is cl...
+- `drm_open_a(arg1, arg2)` → drm_open with an Err's message from Allocator `al`. An Ok takes no memory in either form.
 - `drm_supports_dumb_buffer(arg)` → Check if device supports dumb buffers. Returns Result: Ok(1) or Ok(0).
+- `drm_supports_dumb_buffer_a(arg1, arg2)` → drm_supports_dumb_buffer with an Err's message from Allocator `al`.
 - `drm_verinfo_date(arg)` → (no behavioral docs)
 - `drm_verinfo_desc(arg)` → (no behavioral docs)
 - `drm_verinfo_major(arg)` → (no behavioral docs)
@@ -90,7 +147,8 @@
 - `drm_verinfo_set_minor(arg1, arg2)` → (no behavioral docs)
 - `drm_verinfo_set_name(arg1, arg2)` → (no behavioral docs)
 - `drm_verinfo_set_patch(arg1, arg2)` → (no behavioral docs)
-- `drm_verinfo_to_json(arg1, arg2)` → Hand-rolled JSON serializer — cstring fields; see roadmap.md V1.1.12.
+- `drm_verinfo_to_json(arg1, arg2)` → (no behavioral docs)
+- `drm_verinfo_to_json_a(arg1, arg2, arg3)` → (no behavioral docs)
 
 ### `error` (src/error.cyr)
 
@@ -108,15 +166,18 @@
 - `drm_err_syscall_failed_nr(arg)` → (no behavioral docs)
 - `drm_err_unknown(arg)` → (no behavioral docs)
 - `drm_err_would_block()` → (no behavioral docs)
+- `drm_is_syscall_err(arg)` → Check if a syscall return value indicates error (negative = errno)
+- `drm_result_print_err(arg1, arg2)` → Print error from a Result if it's Err, then return a nonzero code: its errno, or its kind when it...
 - `drm_syserr_errno(arg)` → Get errno value (works for both packed and heap errors)
 - `drm_syserr_kind(arg)` → Get error kind (works for both packed and heap errors)
 - `drm_syserr_message(arg)` → Get error message pointer (0 for packed errors)
 - `drm_syserr_new(arg1, arg2, arg3)` → Create a new error with message (heap-allocated, cold path)
 - `drm_syserr_pack(arg1, arg2)` → Pack kind + errno into a single integer (zero allocation). The mask keeps a stray value in its ow...
 - `drm_syserr_print(arg)` → (no behavioral docs)
-- `is_syscall_err(arg)` → Check if a syscall return value indicates error (negative = errno)
-- `result_print_err(arg1, arg2)` → Print error from a Result if it's Err, then return a nonzero code: its errno, or its kind when it...
-- `wrap_syscall(arg)` → Wrap a raw syscall return: Ok(ret) if >= 0, Err(from_errno) if < 0
+- `drm_wrap_syscall(arg)` → Wrap a raw syscall return: Ok(ret) if >= 0, Err(from_errno) if < 0
+- `is_syscall_err(arg)` → deprecated("use drm_is_syscall_err, or define AGNODRM_PREFIXED_ONLY to drop this name; removed in...
+- `result_print_err(arg1, arg2)` → The names these three had through 1.8.1. sigil has all three too, so a program holding both libra...
+- `wrap_syscall(arg)` → deprecated("use drm_wrap_syscall, or define AGNODRM_PREFIXED_ONLY to drop this name; removed in a...
 
 ### `fuse` (src/fuse.cyr)
 
@@ -359,7 +420,8 @@
 - `update_state_set_slot(arg1, arg2)` → (no behavioral docs)
 - `update_state_set_version(arg1, arg2)` → (no behavioral docs)
 - `update_state_slot(arg)` → (no behavioral docs)
-- `update_state_to_json(arg1, arg2)` → Hand-rolled JSON serializer — cstring fields; see roadmap.md V1.1.12.
+- `update_state_to_json(arg1, arg2)` → (no behavioral docs)
+- `update_state_to_json_a(arg1, arg2, arg3)` → (no behavioral docs)
 - `update_state_version(arg)` → (no behavioral docs)
 - `update_switch_slot(arg1, arg2)` → Mark a slot as active for the next boot. Writes slot marker for argonaut and optionally sets EFI ...
 - `update_validate_version(arg)` → Validate a CalVer version string (YYYY.M.D): a real date in 2024-2100. Returns Result: Ok(0) or Err.
@@ -368,7 +430,7 @@
 ### `util` (src/util.cyr)
 
 - `agnodrm_cstr_starts_with(arg1, arg2)` → Does C string `str` start with C string `prefix`? Single-pass: walks `prefix` and compares, stopp...
-- `agnodrm_fsync(arg)` → Flush `fd` to stable storage. Linux: fsync(2) via sys_fsync. agnos has no per-fd fsync, so xfsync...
+- `agnodrm_fsync(arg)` → Flush `fd` to stable storage. Linux: fsync(2) via sys_fsync. agnos has a per-file flush since its...
 - `agnodrm_is_hex_char(arg)` → Is `ch` an ASCII hex digit (0-9, a-f, A-F)? Single definition shared by the hash/digest validator...
 - `agnodrm_is_name_char(arg)` → Is `ch` valid in a device-mapper / volume name (alphanumeric, `-`, `_`)? Single source for the dm...
 - `agnodrm_json_emit_cstr_or_null(arg1, arg2)` → Emit a JSON value for a possibly-null C string into a str_builder: `null` when the pointer is 0, ...

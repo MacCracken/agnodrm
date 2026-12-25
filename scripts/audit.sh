@@ -7,15 +7,17 @@
 #   2. API surface     — snapshot diff + prose-doc diff
 #   3. Capability map  — diff docs/development/capability-map.md vs. src/
 #   4. Capacity        — cyrius capacity --check src/main.cyr (<85% all tables)
-#   5. Build           — src/main.cyr → build/agnodrm (x86_64 + aarch64 + agnos), verify ELF
+#   5. Build           — src/main.cyr → build/agnodrm (x86_64 + aarch64 + agnos), verify ELF;
+#                        every public fn for agnos, Windows and macOS
 #   6. Smoke           — ./build/agnodrm prints "agnodrm ready"
-#   7. Tests           — cyrius test (tests/tcyr/*.tcyr)
+#   7. Tests           — cyrius test (tests/tcyr/*.tcyr); test_targets as a PE where there is a wine
 #   8. Fmt drift       — cyrfmt output must match every committed source file
 #   9. Lint            — cyrius lint findings (warnings + untracked deferrals), all 4 globs
 #  10. Vet             — cyrius vet src/main.cyr (include-graph audit)
 #  11. Fuzz            — every fuzz/*.fcyr, 10s timeout, must exit 0
 #  12. Benchmarks      — tests/bcyr/bench_all.bcyr runs to completion
-#  13. Dist staleness  — cyrius distlib regenerates the committed bundles exactly
+#  13. Dist staleness  — cyrius distlib regenerates the committed bundles exactly; no name of
+#                        theirs is also sigil's under AGNODRM_PREFIXED_ONLY
 #  14. Lockfile        — cyrius deps --locked, also run first: other gates re-vendor lib/
 #
 # Every compile the gates run (5 build, 7 tests, 11 fuzz, 12 benchmarks) has
@@ -24,6 +26,8 @@
 # Also usable on its own, so CI and release run the SAME build-log classes as
 # this script rather than a hand-copied grep per workflow step:
 #   scripts/audit.sh --check-build-log <label> <logfile>
+#   scripts/audit.sh --cross-build <source...>      (Windows and macOS, logs checked)
+#   scripts/audit.sh --check-names                  (dist/agnodrm.cyr beside lib/sigil.cyr)
 set -euo pipefail
 
 # The generated docs gates 2-3 diff against were produced under the C locale;
@@ -83,6 +87,79 @@ if [ "${1:-}" = "--check-build-log" ]; then
     exit 0
 fi
 
+# cross_build <outdir> <source...> — build each source for Windows (x86_64) and macOS (x86_64
+# and arm64), and read each log. ci.yml and release.yml run this through --cross-build. The
+# macOS targets have no flag of their own yet: cyrius takes them from the environment.
+cross_build() {
+    local out="$1" src name log; shift
+    for src in "$@"; do
+        name=$(basename "${src%.*}")
+        for target in windows macos-x86_64 macos-arm64; do
+            log="$out/cross_$name-$target.log"
+            case "$target" in
+                windows)      cyrius build --win "$src" "$out/$name-$target.exe" > "$log" 2>&1 ;;
+                macos-x86_64) CYRIUS_MACHO=1 cyrius build "$src" "$out/$name-$target" > "$log" 2>&1 ;;
+                macos-arm64)  CYRIUS_MACHO_ARM=1 cyrius build --aarch64 "$src" "$out/$name-$target" > "$log" 2>&1 ;;
+            esac || { cat "$log"; fail "$target build of $name"; }
+            check_build_log "$name for $target" "$log"
+        done
+    done
+    # Not an ELF by another name: PE, and the two Mach-O CPU types.
+    for src in "$@"; do
+        name=$(basename "${src%.*}")
+        [ "$(xxd -p -l 2 "$out/$name-windows.exe")" = "4d5a" ] || fail "$name: not a PE"
+        [ "$(xxd -p -l 8 "$out/$name-macos-x86_64")" = "cffaedfe07000001" ] || fail "$name: not an x86_64 Mach-O"
+        [ "$(xxd -p -l 8 "$out/$name-macos-arm64")" = "cffaedfe0c000001" ] || fail "$name: not an arm64 Mach-O"
+    done
+}
+
+if [ "${1:-}" = "--cross-build" ]; then
+    shift
+    [ $# -ge 1 ] || { echo "usage: scripts/audit.sh --cross-build <source...>" >&2; exit 2; }
+    cross_out=$(mktemp -d "${TMPDIR:-/tmp}/agnodrm-cross.XXXXXX")
+    trap 'rm -rf "$cross_out"' EXIT
+    cross_build "$cross_out" "$@"
+    pass "$* for windows, macos-x86_64, macos-arm64: build logs clean"
+    exit 0
+fi
+
+# check_names <outdir> — compile the full bundle beside lib/sigil.cyr, a stdlib library that
+# has three of its function names, with AGNODRM_PREFIXED_ONLY defined: no name may be defined
+# twice, since the last definition would serve both libraries' callers. Without the define the
+# three old names are still there, and the same compile must see all three: that is what shows
+# this check can fail.
+check_names() {
+    local out="$1" n
+    {
+        echo '#define AGNODRM_PREFIXED_ONLY'
+        for m in string fmt alloc vec str tagged syscalls io hashmap process fs fnptr args mmap sigil; do
+            echo "include \"lib/$m.cyr\""
+        done
+        echo 'include "dist/agnodrm.cyr"'
+        echo 'fn main(): i64 { alloc_init(); return 0; }'
+        echo 'var r = main();'
+        echo 'sys_exit(r);'
+    } > "$out/names.cyr"
+    sed 1d "$out/names.cyr" > "$out/names_old.cyr"
+    cyrius build "$out/names.cyr" "$out/names" > "$out/names.log" 2>&1 \
+        || { cat "$out/names.log"; fail "names: the bundle beside sigil does not build"; }
+    cyrius build "$out/names_old.cyr" "$out/names_old" > "$out/names_old.log" 2>&1 \
+        || { cat "$out/names_old.log"; fail "names: the bundle beside sigil does not build"; }
+    n=$(grep -acE "duplicate (fn|symbol) '" "$out/names_old.log" || true)
+    [ "$n" -eq 3 ] || { cat "$out/names_old.log"; fail "names: expected 3 duplicates without the define, saw $n"; }
+    if grep -aE "duplicate (fn|symbol) '" "$out/names.log"; then
+        fail "names: defined here and in sigil, with AGNODRM_PREFIXED_ONLY"
+    fi
+}
+
+if [ "${1:-}" = "--check-names" ]; then
+    names_out=$(mktemp -d "${TMPDIR:-/tmp}/agnodrm-names.XXXXXX")
+    trap 'rm -rf "$names_out"' EXIT
+    check_names "$names_out"
+    pass "dist/agnodrm.cyr beside sigil: no name defined twice"
+    exit 0
+fi
+
 # Private scratch dir for every log this run writes. The gates used fixed
 # /tmp/audit_*.log paths, so two audits running at once (two checkouts, or a
 # CI-parity run beside a local one) overwrote each other's logs mid-gate and
@@ -134,7 +211,7 @@ xxd -l 4 build/agnodrm | grep -q "7f45 4c46" || fail "ELF magic"
 # CI runs this same gate; catching it locally avoids "passes audit
 # but breaks CI" surprises (per the 1.1.8 → 1.1.9 sub-8-byte
 # struct-field-load incident; full diagnosis at
-# docs/development/issues/2026-05-07-cyrius-aarch64-sub-8-byte-struct-load.md).
+# docs/development/issues/archive/2026-05-07-cyrius-aarch64-sub-8-byte-struct-load.md).
 if command -v cycc_aarch64 >/dev/null 2>&1 || [ -x "$HOME/.cyrius/bin/cycc_aarch64" ]; then
     cyrius build --aarch64 src/main.cyr build/agnodrm-aarch64 > "$AUDIT_TMP/build_aarch64.log" 2>&1 \
         || { cat "$AUDIT_TMP/build_aarch64.log"; fail "aarch64 build"; }
@@ -142,21 +219,23 @@ if command -v cycc_aarch64 >/dev/null 2>&1 || [ -x "$HOME/.cyrius/bin/cycc_aarch
 fi
 # And cross-build for agnos. Unlike aarch64 this needs no extra compiler
 # binary — `--agnos` is the stock x86_64 backend plus -D CYRIUS_TARGET_AGNOS
-# — so it runs unconditionally. agnodrm carries #ifdef CYRIUS_TARGET_AGNOS
-# gating across drm/udev/fuse/bootloader/netns/journald/update (1.4.6, 1.5.0);
-# without this gate those codepaths compile in a configuration nothing checks.
+# — so it runs unconditionally. drm/udev/fuse/bootloader/netns/journald/update
+# answer differently off Linux, and util has agnos arms of its own; without this
+# gate those codepaths compile in a configuration nothing checks.
 cyrius build --agnos src/main.cyr build/agnodrm-agnos > "$AUDIT_TMP/build_agnos.log" 2>&1 \
     || { cat "$AUDIT_TMP/build_agnos.log"; fail "agnos build"; }
 check_build_log "agnos" "$AUDIT_TMP/build_agnos.log"
 xxd -l 4 build/agnodrm-agnos | grep -q "7f45 4c46" || fail "agnos ELF magic"
 # src/main.cyr reaches only the core modules, and cyrius reports an undefined
 # function only inside a reachable fn — so the build above never compiled the
-# agnos arms of journald / netns / bootloader / update / fuse (found at 1.6.2).
-# The API probe calls every public fn, making every agnos arm reachable.
+# off-Linux arms of journald / netns / bootloader / update / fuse (found at 1.6.2).
+# The API probe calls every public fn, making every such arm reachable.
 scripts/gen-api-probe.sh > "$AUDIT_TMP/api_probe.cyr" || fail "api probe generation"
 cyrius build --agnos "$AUDIT_TMP/api_probe.cyr" "$AUDIT_TMP/api_probe_agnos" > "$AUDIT_TMP/build_probe_agnos.log" 2>&1 \
     || { cat "$AUDIT_TMP/build_probe_agnos.log"; fail "agnos API-probe build"; }
 check_build_log "agnos API probe" "$AUDIT_TMP/build_probe_agnos.log"
+# The same probe, and the test of what the library answers off Linux, for Windows and macOS.
+cross_build "$AUDIT_TMP" "$AUDIT_TMP/api_probe.cyr" tests/tcyr/test_targets.tcyr
 pass "build/agnodrm ($(wc -c < build/agnodrm) bytes), agnos ($(wc -c < build/agnodrm-agnos) bytes)"
 
 stage 6/14 "smoke"
@@ -172,8 +251,16 @@ check_build_log "tests" "$AUDIT_TMP/test.log"
 # One "N passed, M failed (T total)" line per file, then a line of files: read them all.
 grep -qE '^[0-9]+ passed, [0-9]+ failed \(' "$AUDIT_TMP/test.log" || fail "test count"
 grep -E '^[0-9]+ passed, [1-9][0-9]* failed' "$AUDIT_TMP/test.log" && fail "tests"
+# The off-Linux answers, run where a wine is installed. Its exit code is the test's.
+wine_note="Windows arms not run (no wine)"
+if command -v wine > /dev/null 2>&1; then
+    (cd "$AUDIT_TMP" && WINEDEBUG=-all timeout 120 wine test_targets-windows.exe < /dev/null) \
+        > "$AUDIT_TMP/wine.log" 2>&1 || { cat "$AUDIT_TMP/wine.log"; fail "test_targets on Windows (wine)"; }
+    grep -q "off Linux: the deferred group" "$AUDIT_TMP/wine.log" || fail "test_targets on Windows (wine): nothing ran"
+    wine_note="$(grep -oE '^[0-9]+ passed' "$AUDIT_TMP/wine.log") under wine"
+fi
 pass "$(grep -E '^[0-9]+ passed, 0 failed \(' "$AUDIT_TMP/test.log" \
-    | awk '{ n += $1 } END { print n }') passed, $(ls tests/tcyr/*.tcyr | wc -l) files"
+    | awk '{ n += $1 } END { print n }') passed, $(ls tests/tcyr/*.tcyr | wc -l) files; $wine_note"
 
 stage 8/14 "fmt drift"
 # Gate the FORMATTER, not just the sources.
@@ -315,7 +402,8 @@ if [ -n "$dist_stale" ]; then
     dist_restore
     fail "dist stale:$dist_stale (run cyrius distlib and cyrius distlib core)"
 fi
-pass "both bundles match their sources"
+check_names "$AUDIT_TMP"
+pass "both bundles match their sources; no name shared with sigil under AGNODRM_PREFIXED_ONLY"
 
 stage 14/14 "lockfile"
 cyrius deps --locked > "$AUDIT_TMP/lock.log" 2>&1 \

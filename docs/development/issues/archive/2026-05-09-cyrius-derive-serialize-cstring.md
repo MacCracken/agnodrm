@@ -1,6 +1,6 @@
 # cyrius `#derive(Serialize)` doesn't handle cstring-pointer fields
 
-**Status:** OPEN (passive — tracked internally, not refiled upstream: a cstring field type is a feature, not a cyrius bug). Re-verified against cyrius 6.6.6 at agnodrm 1.6.2 (2026-09-22): still unsupported; see the section at the end. Re-verified against 6.6.20 at 1.6.3 (2026-11-05): a cstring field still serializes as its heap address (`{"name":6295249,"n":7}`). Re-verified against 6.7.18 at 1.7.3: the same (`{"name":6297221,"count":7}`). After the 1.4.4 decomposition only `update_state` and `drm_verinfo` of the five structs below remain here.
+**Status:** ✅ **CLOSED at agnodrm 1.9.0** (2026-12-24, cyrius 6.7.23 and 6.7.24); see the last section. Before that: OPEN (passive — tracked internally, not refiled upstream: a cstring field type is a feature, not a cyrius bug). Re-verified against cyrius 6.6.6 at agnodrm 1.6.2 (2026-09-22): still unsupported; see the section at the end. Re-verified against 6.6.20 at 1.6.3 (2026-11-05): a cstring field still serializes as its heap address (`{"name":6295249,"n":7}`). Re-verified against 6.7.18 at 1.7.3: the same (`{"name":6297221,"count":7}`). After the 1.4.4 decomposition only `update_state` and `drm_verinfo` of the five structs below remain here.
 **Filed:** 2026-05-09
 **Reporter:** agnosys 1.1.12 / 1.2.0 (during V1.1.12 `#derive(Serialize)` migration; surfaced when 5 of agnosys's 7 diagnostic-status structs needed hand-rolled `_to_json` shims because their fields hold cstring pointers, not `Str` fat pointers).
 **cyrius version observed:** 5.10.6 → 5.10.19 (consistent across the V1.1.12 → 1.2.0 cycle).
@@ -76,7 +76,7 @@ When cyrius announces cstring support in a release note, agnosys reopens this sl
 
 - agnosys CHANGELOG `[1.1.12]` — V1.1.12 ship narrative
 - agnosys CHANGELOG `[1.2.0]` — references the hand-rolls in the consumer-side rollup
-- archived: [`2026-05-07-cyrius-derive-serialize-incomplete.md`](archive/2026-05-07-cyrius-derive-serialize-incomplete.md) — earlier arc that *did* result in upstream fixes (resolved 2026-05-08)
+- archived: [`2026-05-07-cyrius-derive-serialize-incomplete.md`](2026-05-07-cyrius-derive-serialize-incomplete.md) — earlier arc that *did* result in upstream fixes (resolved 2026-05-08)
 
 ## Re-verified against cyrius 6.6.6 (agnodrm 1.6.2, 2026-09-22)
 
@@ -125,3 +125,18 @@ The review did find a real bug in one of them. `update_state_to_json` emitted `p
 through `str_builder_add_int`, so a pending update serialized as the heap address of its version
 string. Fixed in 1.6.2: it now goes through `agnodrm_json_emit_cstr_or_null`, so the unset case
 reads `null` instead of `0`.
+
+## Closed at agnodrm 1.9.0 (cyrius 6.7.24, 2026-12-24)
+
+cyrius 6.7.23 has both things this waited for. A field typed `: cstring` serializes as an escaped string, or `null`, and
+`#derive(Serialize, writer)` emits the writers alone, so neither bayan nor a decoder comes with them.
+
+`drm_verinfo` and `update_state` now derive `<struct>_to_json(p, sb)` and `<struct>_to_json_a(al, p, sb)`, and both hand-written
+serializers are gone.
+
+- `drm_verinfo_to_json` is byte-identical to the hand-written one on null and empty strings, every byte from 1 to 255, 70,000
+  quotes and the largest and smallest numbers.
+- `update_state_to_json` gained a key: the derive writes every field, so `previous`, which the hand-written one left out, is
+  now there, `null` or a string.
+- `cyrius api-surface` lists both writers at their real arity, 2 and 3.
+- A consumer that calls either writer needs cyrius 6.7.23. On 6.7.22 they are undefined functions and the build fails.

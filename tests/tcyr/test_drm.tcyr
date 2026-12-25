@@ -1,0 +1,1098 @@
+# test_drm.tcyr — the DRM queries against a model of the kernel, and against the real one.
+#
+# The model answers in place of the ioctls. It is written from include/uapi/drm/drm_mode.h with
+# its own offsets, not from src/drm.cyr's structs, so a field at the wrong offset shows. It
+# keeps the kernel's rules: ids are copied up to the room given and the real count comes back,
+# modes are copied all or not at all, and a mode count of 0 asks for a probe.
+#
+# The last part asks the real kernel and compares with /sys/class/drm. It is skipped on a host
+# with no card it may open, and under qemu-user, which does not translate these ioctls.
+#
+# Run: cyrius test tests/tcyr/test_drm.tcyr
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/tagged.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/process.cyr"
+include "lib/fs.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/error.cyr"
+include "src/util.cyr"
+include "src/drm.cyr"
+
+# ================================================================
+# An allocator that counts what it is owed
+# ================================================================
+
+# Every block comes back filled with 0xAA, so a field nobody set shows, and with 8 bytes more
+# after it, which must still be 0xAA when it goes back. Request number `_ca_fail_at` is
+# refused, and with `_ca_fail_on` every later one is too.
+var _ca_blocks: i64[512];
+var _ca_sizes: i64[512];
+var _ca_overruns = 0;
+var _ca_heap = 0;           # what its blocks have taken from the heap since _ca_arm
+var _ca_live = 0;
+var _ca_calls = 0;
+var _ca_strays = 0;
+var _ca_fail_at = 0;
+var _ca_fail_on = 0;
+
+fn _ca_alloc(state, size): i64 {
+    _ca_calls = _ca_calls + 1;
+    if (_ca_fail_at != 0) {
+        if (_ca_calls == _ca_fail_at) { return 0; }
+        if (_ca_fail_on == 1 && _ca_calls > _ca_fail_at) { return 0; }
+    }
+    var before = alloc_used();
+    var p = alloc(size + 8);
+    _ca_heap = _ca_heap + alloc_used() - before;
+    memset(p, 0xAA, size + 8);
+    var i = 0;
+    while (_ca_blocks[i] != 0) { i = i + 1; }
+    _ca_blocks[i] = p;
+    _ca_sizes[i] = size;
+    _ca_live = _ca_live + 1;
+    return p;
+}
+
+fn _ca_free(state, p): i64 {
+    var i = 0;
+    while (i < 512) {
+        if (_ca_blocks[i] == p && p != 0) {
+            _ca_blocks[i] = 0;
+            if (load64(p + _ca_sizes[i]) != 0xAAAAAAAAAAAAAAAA) { _ca_overruns = _ca_overruns + 1; }
+            _ca_live = _ca_live - 1;
+            return 0;
+        }
+        i = i + 1;
+    }
+    _ca_strays = _ca_strays + 1;
+    return 0;
+}
+
+fn _ca_realloc(state, p, old_size, new_size): i64 { return 0; }
+fn _ca_reset(state): i64 { return 0; }
+
+fn _ca_arm(fail_at, fail_on): i64 {
+    _ca_calls = 0;
+    _ca_heap = 0;
+    _ca_fail_at = fail_at;
+    _ca_fail_on = fail_on;
+    return 0;
+}
+
+# ================================================================
+# The model of the kernel
+# ================================================================
+
+enum FkMax { FK_CONNS = 300; }
+
+var _fk_id: i64[300];
+var _fk_type: i64[300];
+var _fk_type_id: i64[300];
+var _fk_status: i64[300];
+var _fk_modes: i64[300];
+var _fk_pref: i64[300];
+var _fk_err: i64[300];
+var _fk_grow: i64[300];     # modes the connector gains after each read
+var _fk_count = 0;
+var _fk_probes = 0;
+var _fk_junk = 0;           # requests with something in a field the caller did not mean
+var _fk_calls = 0;
+var _fk_eintr = 0;          # the next this many calls answer -EINTR
+var _fk_again = 0;          # 1: every call answers -EAGAIN
+var _fk_res_err = 0;
+var _fk_cap_err = 0;
+var _fk_dumb = 1;           # what DRM_CAP_DUMB_BUFFER answers
+
+var _fk_name = "amdgpu";
+var _fk_date = "0";
+var _fk_desc = "AMD GPU";
+var _fk_len_lie = 0;        # what the first version call says each length is, 0 for the truth
+var _fk_ver_err_at = 0;     # the version call to refuse, 0 for none
+var _fk_ver_calls = 0;
+
+fn _fk_reset(): i64 {
+    _fk_count = 0;
+    _fk_probes = 0;
+    _fk_junk = 0;
+    _fk_calls = 0;
+    _fk_eintr = 0;
+    _fk_again = 0;
+    _fk_res_err = 0;
+    _fk_cap_err = 0;
+    _fk_len_lie = 0;
+    _fk_ver_err_at = 0;
+    _fk_ver_calls = 0;
+    _fk_name = "amdgpu";
+    return 0;
+}
+
+fn _fk_add(id, type, type_id, status, modes): i64 {
+    var k = _fk_count;
+    _fk_id[k] = id;
+    _fk_type[k] = type;
+    _fk_type_id[k] = type_id;
+    _fk_status[k] = status;
+    _fk_modes[k] = modes;
+    _fk_pref[k] = 0;
+    _fk_err[k] = 0;
+    _fk_grow[k] = 0;
+    _fk_count = k + 1;
+    return k;
+}
+
+# Mode `i` of connector `k`, every number different from its neighbours'.
+fn _fk_mode(at, k, i): i64 {
+    memset(at, 0, 68);
+    store32(at, 148500 + i);        # clock
+    store16(at + 4, 1920 + i);      # hdisplay
+    store16(at + 6, 2008);          # hsync_start
+    store16(at + 8, 2052);          # hsync_end
+    store16(at + 10, 2200);         # htotal
+    store16(at + 12, 3);            # hskew
+    store16(at + 14, 1080 + i);     # vdisplay
+    store16(at + 16, 1084);         # vsync_start
+    store16(at + 18, 1089);         # vsync_end
+    store16(at + 20, 1125);         # vtotal
+    store16(at + 22, 2);            # vscan
+    store32(at + 24, 60);           # vrefresh
+    store32(at + 28, 0x80000005);   # flags
+    store32(at + 32, 0x40);         # type: driver
+    if (_fk_pref[k] == i) { store32(at + 32, 0x48); }
+    memset(at + 36, 109, 32);       # name: 32 bytes of 'm', no NUL
+    return 0;
+}
+
+fn _fk_copy_field(arg, len_at, ptr_at, value): i64 {
+    var have = strlen(value);
+    var room = load64(arg + len_at);
+    if (room > have) { room = have; }
+    if (load64(arg + ptr_at) != 0) { memcpy(load64(arg + ptr_at), value, room); }
+    store64(arg + len_at, have);
+    if (_fk_len_lie != 0 && _fk_ver_calls == 1) { store64(arg + len_at, _fk_len_lie); }
+    return 0;
+}
+
+fn _fk_version(arg): i64 {
+    _fk_ver_calls = _fk_ver_calls + 1;
+    if (_fk_ver_calls == _fk_ver_err_at) { return 0 - ENODEV; }
+    store32(arg, 3);
+    store32(arg + 4, 61);
+    store32(arg + 8, 2);
+    _fk_copy_field(arg, 16, 24, _fk_name);
+    _fk_copy_field(arg, 32, 40, _fk_date);
+    _fk_copy_field(arg, 48, 56, _fk_desc);
+    return 0;
+}
+
+# Count a request whose bytes from `from` up to `to` are not all 0. The kernel takes any
+# non-zero count there as room, and writes to the pointer beside it.
+fn _fk_zero(arg, from, to): i64 {
+    while (from < to) {
+        if (load8(arg + from) != 0) { _fk_junk = _fk_junk + 1; return 0; }
+        from = from + 1;
+    }
+    return 0;
+}
+
+# Leave the stack below the caller full of 0xFF, for a struct nobody cleared to pick up.
+fn _dirty_stack(): i64 {
+    var junk[16384];
+    memset(&junk, 0xFF, 16384);
+    return load8(&junk);
+}
+
+fn _fk_resources(arg): i64 {
+    _fk_zero(arg, 0, 16);                   # framebuffers, crtcs
+    _fk_zero(arg, 24, 40);                  # encoders, and the counts of those three
+    _fk_zero(arg, 44, 64);
+    if (_fk_res_err != 0) { return 0 - _fk_res_err; }
+    var room = load32(arg + 40);
+    var i = 0;
+    while (i < _fk_count && i < room) {
+        store32(load64(arg + 16) + i * 4, _fk_id[i]);
+        i = i + 1;
+    }
+    store32(arg + 32, 1);
+    store32(arg + 36, 2);
+    store32(arg + 40, _fk_count);
+    store32(arg + 44, 3);
+    return 0;
+}
+
+fn _fk_connector(arg): i64 {
+    _fk_zero(arg, 0, 8);                    # encoders
+    _fk_zero(arg, 16, 32);                  # props and their values
+    _fk_zero(arg, 36, 48);                  # their counts, encoder_id
+    _fk_zero(arg, 52, 80);
+    var k = 0;
+    while (k < _fk_count) {
+        if (_fk_id[k] == load32(arg + 48)) { break; }
+        k = k + 1;
+    }
+    if (k == _fk_count) { return 0 - ENOENT; }
+    if (_fk_err[k] != 0) { return 0 - _fk_err[k]; }
+    var n = _fk_modes[k];
+    var room = load32(arg + 32);
+    if (room == 0) { _fk_probes = _fk_probes + 1; }
+    var i = 0;
+    while (i < n && room >= n) {
+        _fk_mode(load64(arg + 8) + i * 68, k, i);
+        i = i + 1;
+    }
+    store32(arg + 32, n);
+    store32(arg + 36, 9);                   # count_props
+    store32(arg + 40, 1);                   # count_encoders
+    store32(arg + 44, 90 + k);              # encoder_id
+    store32(arg + 52, _fk_type[k]);
+    store32(arg + 56, _fk_type_id[k]);
+    store32(arg + 60, _fk_status[k]);
+    store32(arg + 64, 600 + k);             # mm_width
+    store32(arg + 68, 340 + k);             # mm_height
+    store32(arg + 72, 4);                   # subpixel
+    _fk_modes[k] = n + _fk_grow[k];
+    return 0;
+}
+
+fn _fk_ioctl(fd, request, arg): i64 {
+    _fk_calls = _fk_calls + 1;
+    if (_fk_eintr > 0) {
+        _fk_eintr = _fk_eintr - 1;
+        return 0 - EINTR;
+    }
+    if (_fk_again == 1) { return 0 - EAGAIN; }
+    if (request == 0xC0406400) { return _fk_version(arg); }
+    if (request == 0xC010640C) {
+        if (_fk_cap_err != 0) { return 0 - _fk_cap_err; }
+        store64(arg + 8, load64(arg) * 100);
+        if (load64(arg) == DRM_CAP_DUMB_BUFFER) { store64(arg + 8, _fk_dumb); }
+        return 0;
+    }
+    if (request == 0xC04064A0) { return _fk_resources(arg); }
+    if (request == 0xC05064A7) { return _fk_connector(arg); }
+    return 0 - ENOTTY;
+}
+
+# ================================================================
+# The kernel's layouts
+# ================================================================
+
+fn test_abi(): i64 {
+    println("-- kernel layouts --");
+    assert_eq(DRM_IOCTL_MODE_GETRESOURCES, 0xC04064A0, "abi_getresources");
+    assert_eq(DRM_IOCTL_MODE_GETCONNECTOR, 0xC05064A7, "abi_getconnector");
+    assert_eq(sizeof(_drm_card_res), 64, "abi_res_size");
+    assert_eq(offsetof(_drm_card_res, connector_ids), 16, "abi_res_ids");
+    assert_eq(offsetof(_drm_card_res, count_connectors), 40, "abi_res_count");
+    assert_eq(sizeof(_drm_get_connector), 80, "abi_conn_size");
+    assert_eq(offsetof(_drm_get_connector, modes), 8, "abi_conn_modes");
+    assert_eq(offsetof(_drm_get_connector, count_modes), 32, "abi_conn_count");
+    assert_eq(offsetof(_drm_get_connector, connector_id), 48, "abi_conn_id");
+    assert_eq(sizeof(drm_modeinfo) + DRM_MODEINFO_NAME_LEN, DRM_MODEINFO_SIZE, "abi_mode_size");
+    assert_eq(DRM_MODEINFO_SIZE, 68, "abi_mode_size_68");
+    return 0;
+}
+
+# ================================================================
+# Connectors and modes
+# ================================================================
+
+fn test_connectors(al): i64 {
+    println("-- connectors and modes --");
+    var out: i64[300];
+    _drm_ioctl_fn = &_fk_ioctl;
+    _fk_reset();
+    _fk_add(128, 10, 1, 2, 0);
+    _fk_add(138, 11, 1, 1, 3);
+    _fk_add(147, 99, 7, 3, 1);
+    _fk_pref[1] = 1;
+    _fk_pref[2] = 0 - 1;
+
+    _ca_arm(0, 0);
+    _dirty_stack();
+    var t, n = drm_list_connectors_a(al, 77, &out, 300);
+    assert_eq(_fk_junk, 0, "conn_requests_clean");
+    assert_eq(is_ok(t), 1, "conn_ok");
+    assert_eq(n, 3, "conn_count");
+    assert_eq(_ca_live, 3, "conn_one_block_each");
+    var c = out[0];
+    assert_eq(drm_conninfo_id(c), 128, "conn0_id");
+    assert_eq(drm_conninfo_type(c), DRM_CONN_DISPLAYPORT, "conn0_type");
+    assert_eq(drm_conninfo_type_id(c), 1, "conn0_type_id");
+    assert_eq(drm_conninfo_status(c), DRM_DISCONNECTED, "conn0_status");
+    assert_eq(drm_conninfo_mode_count(c), 0, "conn0_modes");
+    assert_eq(drm_conninfo_mode(c, 0), 0, "conn0_no_mode");
+    assert_eq(drm_conninfo_preferred_mode(c), 0, "conn0_no_preferred");
+    c = out[1];
+    assert_eq(drm_conninfo_id(c), 138, "conn1_id");
+    assert_eq(drm_conninfo_type(c), DRM_CONN_HDMIA, "conn1_type");
+    assert_eq(drm_conninfo_status(c), DRM_CONNECTED, "conn1_status");
+    assert_eq(drm_conninfo_mm_width(c), 601, "conn1_mm_width");
+    assert_eq(drm_conninfo_mm_height(c), 341, "conn1_mm_height");
+    assert_eq(drm_conninfo_mode_count(c), 3, "conn1_modes");
+    var m = drm_conninfo_mode(c, 2);
+    assert_eq(drm_modeinfo_clock(m), 148502, "mode_clock");
+    assert_eq(drm_modeinfo_hdisplay(m), 1922, "mode_hdisplay");
+    assert_eq(drm_modeinfo_hsync_start(m), 2008, "mode_hsync_start");
+    assert_eq(drm_modeinfo_hsync_end(m), 2052, "mode_hsync_end");
+    assert_eq(drm_modeinfo_htotal(m), 2200, "mode_htotal");
+    assert_eq(drm_modeinfo_hskew(m), 3, "mode_hskew");
+    assert_eq(drm_modeinfo_vdisplay(m), 1082, "mode_vdisplay");
+    assert_eq(drm_modeinfo_vsync_start(m), 1084, "mode_vsync_start");
+    assert_eq(drm_modeinfo_vsync_end(m), 1089, "mode_vsync_end");
+    assert_eq(drm_modeinfo_vtotal(m), 1125, "mode_vtotal");
+    assert_eq(drm_modeinfo_vscan(m), 2, "mode_vscan");
+    assert_eq(drm_modeinfo_vrefresh(m), 60, "mode_vrefresh");
+    assert_eq(drm_modeinfo_flags(m), 0x80000005, "mode_flags");
+    assert_eq(drm_modeinfo_type(m), 0x40, "mode_type");
+    # The model leaves the name without its NUL. Each mode's ends all the same.
+    assert_eq(strlen(drm_modeinfo_name(drm_conninfo_mode(c, 0))), 31, "mode_name_ends_first");
+    assert_eq(strlen(drm_modeinfo_name(m)), 31, "mode_name_ends_last");
+    assert_eq(drm_conninfo_mode(c, 3), 0, "mode_past_last");
+    assert_eq(drm_conninfo_mode(c, 0 - 1), 0, "mode_negative");
+    assert_eq(drm_conninfo_preferred_mode(c), drm_conninfo_mode(c, 1), "mode_preferred");
+    c = out[2];
+    assert_eq(drm_conninfo_status(c), DRM_CONN_STATUS_UNKNOWN, "conn2_status");
+    assert_eq(drm_conninfo_type_id(c), 7, "conn2_type_id");
+    assert_eq(drm_conninfo_preferred_mode(c), 0, "conn2_none_preferred");
+    assert_eq(_fk_probes, 0, "conn_never_probes");
+    _drm_free_list(al, &out, 3);
+    assert_eq(_ca_live, 0, "conn_freed");
+    assert_eq(_ca_strays, 0, "conn_freed_once");
+    assert_eq(_ca_overruns, 0, "conn_inside_its_block");
+    assert_eq(out[1], 0, "conn_entry_cleared");
+
+    # Room for one: the first, and nothing else read.
+    var t1, n1 = drm_list_connectors_a(al, 77, &out, 1);
+    assert_eq(n1, 1, "conn_max_one");
+    assert_eq(_ca_live, 1, "conn_max_one_block");
+    _drm_free_list(al, &out, 1);
+    var t0, n0 = drm_list_connectors(77, 0, 0);
+    assert_eq(is_ok(t0), 1, "conn_max_none_ok");
+    assert_eq(n0, 0, "conn_max_none");
+    var ta, na = drm_list_connectors(77, 0, 4);
+    assert_eq(is_err_result(ta), 1, "conn_null_array");
+    assert_eq(drm_syserr_kind(na), DRM_ERR_INVALID_ARGUMENT, "conn_null_array_kind");
+    var tb, nb = drm_list_connectors(77, &out, 0 - 1);
+    assert_eq(is_err_result(tb), 1, "conn_negative_max");
+
+    # The plain form is the same query.
+    var tp, np = drm_list_connectors(77, &out, 300);
+    assert_eq(np, 3, "conn_plain_count");
+    assert_eq(drm_modeinfo_vdisplay(drm_conninfo_mode(out[1], 1)), 1081, "conn_plain_mode");
+    return 0;
+}
+
+# The modes of a connector with `modes` of them, gaining `grow` after each read: how many come
+# back, or a negative errno.
+fn _mode_count(modes, grow): i64 {
+    var out: i64[4];
+    _fk_reset();
+    _fk_add(7, 14, 1, 1, modes);
+    _fk_grow[0] = grow;
+    var t, n = drm_list_connectors(77, &out, 4);
+    if (is_err_result(t) == 1) { return 0 - drm_syserr_errno(n); }
+    var last = drm_conninfo_mode(out[0], drm_conninfo_mode_count(out[0]) - 1);
+    if (last == 0) { return 0; }
+    # The kernel copies all of them or none: a last mode that is not itself means none came.
+    if (drm_modeinfo_hdisplay(last) != ((1920 + drm_conninfo_mode_count(out[0]) - 1) & 0xFFFF)) { return 0 - 1; }
+    return drm_conninfo_mode_count(out[0]);
+}
+
+fn test_connector_limits(al): i64 {
+    println("-- connector limits and failures --");
+    var out: i64[300];
+    assert_eq(_mode_count(0, 0), 0, "modes_none");
+    assert_eq(_mode_count(64, 0), 64, "modes_first_room_exact");
+    assert_eq(_mode_count(65, 0), 65, "modes_one_past_room");
+    assert_eq(_mode_count(4096, 0), 4096, "modes_most");
+    assert_eq(_mode_count(4097, 0), 0 - EOVERFLOW, "modes_too_many");
+    # Modes that appear between the two reads: read again, not cut.
+    assert_eq(_mode_count(65, 1), 0 - EOVERFLOW, "modes_always_growing_ends");
+    _fk_reset();
+    _fk_add(7, 14, 1, 1, 64);
+    _fk_grow[0] = 5;
+    var tg, ng = drm_list_connectors(77, &out, 4);
+    assert_eq(drm_conninfo_mode_count(out[0]), 64, "modes_grew_after_read");
+    var tg2, ng2 = drm_list_connectors(77, &out, 4);
+    assert_eq(is_err_result(tg2), 1, "modes_grow_forever_err");
+
+    # As many connectors as fit, and one more.
+    _fk_reset();
+    var i = 0;
+    while (i < 256) {
+        _fk_add(1000 + i, 15, i + 1, 2, 0);
+        i = i + 1;
+    }
+    var t, n = drm_list_connectors(77, &out, 300);
+    assert_eq(n, 256, "conns_most");
+    assert_eq(drm_conninfo_id(out[255]), 1255, "conns_most_last");
+    _fk_add(2000, 15, 300, 2, 0);
+    var tm, nm = drm_list_connectors(77, &out, 300);
+    assert_eq(is_err_result(tm), 1, "conns_too_many");
+    assert_eq(drm_syserr_errno(nm), EOVERFLOW, "conns_too_many_errno");
+
+    # One that goes between the listing and the reading is left out, and the rest are read.
+    _fk_reset();
+    _fk_add(1, 11, 1, 1, 2);
+    _fk_add(2, 11, 2, 1, 2);
+    _fk_add(3, 11, 3, 1, 2);
+    _fk_err[1] = ENOENT;
+    var tv, nv = drm_list_connectors(77, &out, 300);
+    assert_eq(nv, 2, "conn_vanished_count");
+    assert_eq(drm_conninfo_id(out[1]), 3, "conn_vanished_next");
+    _fk_err[1] = 0;
+    _fk_err[2] = ENOENT;
+    var tw, nw = drm_list_connectors(77, &out, 300);
+    assert_eq(is_ok(tw), 1, "conn_vanished_last_ok");
+    assert_eq(nw, 2, "conn_vanished_last");
+
+    # Any other failure is the call's, and what was read goes back.
+    _fk_err[2] = ENODEV;
+    _ca_arm(0, 0);
+    var te, ne = drm_list_connectors_a(al, 77, &out, 300);
+    assert_eq(is_err_result(te), 1, "conn_read_err");
+    assert_eq(drm_syserr_errno(ne), ENODEV, "conn_read_errno");
+    assert_eq(_ca_live, 1, "conn_read_err_only_its_message");
+    free_via(al, ne);
+    assert_eq(_ca_live, 0, "conn_read_err_freed");
+
+    # A driver with no mode-setting has no connectors. A render node may not ask.
+    _fk_res_err = EOPNOTSUPP;
+    var tk, nk = drm_list_connectors(77, &out, 300);
+    assert_eq(is_ok(tk), 1, "conn_no_kms_ok");
+    assert_eq(nk, 0, "conn_no_kms");
+    _fk_res_err = EACCES;
+    var tr, nr = drm_list_connectors(77, &out, 300);
+    assert_eq(is_err_result(tr), 1, "conn_render_node");
+    assert_eq(drm_syserr_errno(nr), EACCES, "conn_render_node_errno");
+    assert_eq(drm_syserr_kind(nr), DRM_ERR_SYSCALL_FAILED, "conn_render_node_kind");
+
+    # A signal is not a failure, and a driver that is always busy does not hold the caller.
+    _fk_res_err = 0;
+    _fk_err[2] = 0;
+    _fk_eintr = 63;
+    var ti, ni = drm_list_connectors(77, &out, 300);
+    assert_eq(ni, 3, "conn_eintr_retried");
+    _fk_again = 1;
+    _fk_calls = 0;
+    var tz, nz = drm_list_connectors(77, &out, 300);
+    assert_eq(is_err_result(tz), 1, "conn_busy_gives_up");
+    assert_eq(drm_syserr_errno(nz), EAGAIN, "conn_busy_errno");
+    assert_eq(_fk_calls, 64, "conn_busy_bounded");
+    return 0;
+}
+
+# Every allocation of a query refused in turn, alone and with all that follow. The Err says
+# ENOMEM, nothing but the Err itself is left, and with no memory for that either it is packed.
+fn _refuse_each(al, what, wants): i64 {
+    var out: i64[8];
+    var on = 0;
+    while (on < 2) {
+        var at = 1;
+        while (at <= wants) {
+            _fk_ver_calls = 0;
+            _ca_arm(at, on);
+            var t = 0;
+            var v = 0;
+            if (what == 0) { t, v = drm_list_connectors_a(al, 77, &out, 8); }
+            if (what == 1) { t, v = drm_get_driver_version_a(al, 77); }
+            if (what == 2) { t, v = drm_list_devices_a(al, &out, 8); }
+            assert_eq(is_err_result(t), 1, "refused_err");
+            assert_eq(drm_syserr_errno(v), ENOMEM, "refused_enomem");
+            assert_eq(drm_syserr_kind(v), DRM_ERR_IO, "refused_kind");
+            if (on == 0) {
+                assert_eq(_ca_live, 1, "refused_only_the_err");
+                assert(drm_syserr_message(v) != 0, "refused_message");
+                free_via(al, v);
+            } else {
+                assert_eq(drm_syserr_message(v), 0, "refused_packed");
+            }
+            assert_eq(_ca_live, 0, "refused_nothing_left");
+            at = at + 1;
+        }
+        on = on + 1;
+    }
+    _ca_arm(0, 0);
+    return 0;
+}
+
+# ================================================================
+# Driver version
+# ================================================================
+
+fn test_version(al): i64 {
+    println("-- driver version --");
+    _fk_reset();
+    _ca_arm(0, 0);
+    var t, v = drm_get_driver_version_a(al, 77);
+    assert_eq(is_ok(t), 1, "ver_ok");
+    assert_eq(_ca_live, 1, "ver_one_block");
+    assert_eq(drm_verinfo_major(v), 3, "ver_major");
+    assert_eq(drm_verinfo_minor(v), 61, "ver_minor");
+    assert_eq(drm_verinfo_patch(v), 2, "ver_patch");
+    assert_eq(streq(drm_verinfo_name(v), "amdgpu"), 1, "ver_name");
+    assert_eq(streq(drm_verinfo_date(v), "0"), 1, "ver_date");
+    assert_eq(streq(drm_verinfo_desc(v), "AMD GPU"), 1, "ver_desc");
+    free_via(al, v);
+    assert_eq(_ca_live, 0, "ver_freed");
+    assert_eq(_ca_strays, 0, "ver_freed_once");
+    assert_eq(_ca_overruns, 0, "ver_inside_its_block");
+
+    # Lengths no driver should report: 2^63, which is negative here, and one past the cap.
+    _fk_reset();
+    _fk_len_lie = 1 << 63;
+    var th, vh = drm_get_driver_version(77);
+    assert_eq(is_ok(th), 1, "ver_len_huge_ok");
+    assert_eq(strlen(drm_verinfo_name(vh)), 0, "ver_len_huge_empty");
+    _fk_reset();
+    var long = alloc(5001);
+    memset(long, 97, 5000);
+    store8(long + 5000, 0);
+    _fk_name = long;
+    var tl, vl = drm_get_driver_version(77);
+    assert_eq(strlen(drm_verinfo_name(vl)), 4096, "ver_len_capped");
+    assert_eq(streq(drm_verinfo_date(vl), "0"), 1, "ver_len_capped_next");
+
+    # Refused at the lengths, then at the strings.
+    _fk_reset();
+    _fk_ver_err_at = 1;
+    _ca_arm(0, 0);
+    var ta, va = drm_get_driver_version_a(al, 77);
+    assert_eq(is_err_result(ta), 1, "ver_err_first");
+    assert_eq(drm_syserr_errno(va), ENODEV, "ver_err_first_errno");
+    free_via(al, va);
+    _fk_ver_calls = 0;
+    _fk_ver_err_at = 2;
+    var tb, vb = drm_get_driver_version_a(al, 77);
+    assert_eq(is_err_result(tb), 1, "ver_err_second");
+    assert_eq(_ca_live, 1, "ver_err_second_only_its_message");
+    free_via(al, vb);
+    assert_eq(_ca_live, 0, "ver_err_second_freed");
+    return 0;
+}
+
+# The derived writers, against text written out by hand.
+fn test_verinfo_json(): i64 {
+    println("-- driver version as JSON --");
+    var v = drm_verinfo_new(0 - 1, 2, 3, "a\"b\\c", 0, "\t\x01/é");
+    var sb = str_builder_new();
+    assert_eq(drm_verinfo_to_json(v, sb), 0, "json_ok");
+    var want = "{\"major\":-1,\"minor\":2,\"patch\":3,\"name\":\"a\\\"b\\\\c\"," +
+        "\"date\":null,\"desc\":\"\\t\\u0001/é\"}";
+    assert_streq(str_cstr(str_builder_build(sb)), want, "json_escapes");
+    var sa = str_builder_new();
+    assert_eq(drm_verinfo_to_json_a(default_alloc(), v, sa), 0, "json_a_ok");
+    assert_streq(str_cstr(str_builder_build(sa)), want, "json_a_escapes");
+    return 0;
+}
+
+# ================================================================
+# Listing nodes
+# ================================================================
+
+fn _touch(dir, name): i64 {
+    var p = str_builder_new();
+    str_builder_add_cstr(p, dir);
+    str_builder_add_cstr(p, name);
+    return file_write_all(str_cstr(str_builder_build(p)), "x", 1);
+}
+
+fn _rm(dir, name): i64 {
+    var p = str_builder_new();
+    str_builder_add_cstr(p, dir);
+    str_builder_add_cstr(p, name);
+    return xunlink(str_cstr(str_builder_build(p)));
+}
+
+fn _numbered(name, i): i64 {
+    var p = str_builder_new();
+    str_builder_add_cstr(p, name);
+    str_builder_add_int(p, i);
+    return str_cstr(str_builder_build(p));
+}
+
+# 1 if one of the `n` paths in `out` is `dir` + `name`.
+fn _listed(out, n, dir, name): i64 {
+    var p = str_builder_new();
+    str_builder_add_cstr(p, dir);
+    str_builder_add_cstr(p, name);
+    var want = str_cstr(str_builder_build(p));
+    var i = 0;
+    while (i < n) {
+        if (streq(load64(out + i * 8), want) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# A dirent64 record of `reclen` bytes at `at`, its name `name`.
+fn _dirent(at, reclen, name): i64 {
+    memset(at, 0, reclen);
+    store64(at, 1);
+    store16(at + 16, reclen);
+    memcpy(at + 19, name, strlen(name));
+    return at + reclen;
+}
+
+# What a walk for "card" takes from the `n` bytes at `buf`.
+fn _walk(buf, n, out): i64 {
+    var w: _drm_walk;
+    w.al = default_alloc();
+    w.out = out;
+    w.max = 8;
+    w.count = 0;
+    w.dir = "/d/";
+    w.prefix = "card";
+    assert_eq(_drm_walk_take(&w, buf, n), 0, "walk_ok");
+    return w.count;
+}
+
+fn test_nodes(al): i64 {
+    println("-- card and render nodes --");
+    var dir = _numbered("/tmp/agnodrm-dri-", sys_getpid());
+    assert_eq(xmkdir(dir, 0x1C0), 0, "nodes_fx_mkdir");
+    var p = str_builder_new();
+    str_builder_add_cstr(p, dir);
+    str_builder_add_cstr(p, "/");
+    dir = str_cstr(str_builder_build(p));
+    _drm_dri_dir = dir;
+    var out: i64[512];
+
+    _ca_arm(0, 0);
+    var t0, n0 = drm_list_devices_a(al, &out, 8);
+    assert_eq(is_ok(t0), 1, "nodes_empty_ok");
+    assert_eq(n0, 0, "nodes_empty");
+
+    _touch(dir, "card0");
+    _touch(dir, "card10");
+    _touch(dir, "renderD128");
+    _touch(dir, "renderD129");
+    _touch(dir, "renderD130");
+    _touch(dir, "controlD64");
+    _touch(dir, "car");
+    _touch(dir, "render");
+    var t, n = drm_list_devices_a(al, &out, 8);
+    assert_eq(n, 2, "nodes_cards");
+    assert_eq(_ca_live, 2, "nodes_cards_blocks");
+    assert_eq(_listed(&out, n, dir, "card0"), 1, "nodes_card0");
+    assert_eq(_listed(&out, n, dir, "card10"), 1, "nodes_card10");
+    _drm_free_list(al, &out, n);
+    var tr, nr = drm_list_render_nodes_a(al, &out, 8);
+    assert_eq(nr, 3, "nodes_render");
+    assert_eq(_listed(&out, nr, dir, "renderD128"), 1, "nodes_render_128");
+    assert_eq(_listed(&out, nr, dir, "renderD130"), 1, "nodes_render_130");
+    _drm_free_list(al, &out, nr);
+    assert_eq(_ca_live, 0, "nodes_freed");
+    var tm, nm = drm_list_render_nodes(&out, 2);
+    assert_eq(nm, 2, "nodes_max");
+    var tn, nn = drm_list_render_nodes(0, 2);
+    assert_eq(is_err_result(tn), 1, "nodes_null_array");
+    var tg, ng = drm_list_render_nodes(&out, 0 - 1);
+    assert_eq(is_err_result(tg), 1, "nodes_negative_max");
+    _refuse_each(al, 2, 2);
+
+    # More names than one 4 KiB read holds: 24 bytes or more each.
+    var i = 0;
+    while (i < 300) {
+        _touch(dir, _numbered("card1000", i));
+        i = i + 1;
+    }
+    var tb, nb = drm_list_devices(&out, 512);
+    assert_eq(nb, 302, "nodes_many");
+    assert_eq(_listed(&out, nb, dir, "card1000299"), 1, "nodes_many_last");
+    i = 0;
+    while (i < 300) {
+        _rm(dir, _numbered("card1000", i));
+        i = i + 1;
+    }
+
+    # A directory that is a file, and one that is not there.
+    var fp = str_builder_new();
+    str_builder_add_cstr(fp, dir);
+    str_builder_add_cstr(fp, "card0/");
+    _drm_dri_dir = str_cstr(str_builder_build(fp));
+    var tf, nf = drm_list_devices(&out, 8);
+    assert_eq(is_err_result(tf), 1, "nodes_not_a_dir");
+    assert_eq(drm_syserr_kind(nf), DRM_ERR_IO, "nodes_not_a_dir_kind");
+    assert_eq(drm_syserr_errno(nf), ENOTDIR, "nodes_not_a_dir_errno");
+    _drm_dri_dir = "/tmp/agnodrm-no-such-directory/";
+    var tx, nx = drm_list_render_nodes(&out, 8);
+    assert_eq(is_err_result(tx), 1, "nodes_no_dir");
+    assert_eq(drm_syserr_kind(nx), DRM_ERR_NOT_SUPPORTED, "nodes_no_dir_kind");
+    _drm_dri_dir = 0;
+
+    _rm(dir, "card0");
+    _rm(dir, "card10");
+    _rm(dir, "renderD128");
+    _rm(dir, "renderD129");
+    _rm(dir, "renderD130");
+    _rm(dir, "controlD64");
+    _rm(dir, "car");
+    _rm(dir, "render");
+    assert_eq(xrmdir(dir), 0, "nodes_fx_rmdir");
+
+    # Records the kernel would not write. Each stream starts with a good one.
+    var buf: i64[64];
+    var at = _dirent(&buf, 32, "card7");
+    _dirent(at, 32, "card8");
+    assert_eq(_walk(&buf, 64, &out), 2, "walk_good");
+    assert_eq(streq(out[1], "/d/card8"), 1, "walk_path");
+    store16(at + 16, 0);
+    assert_eq(_walk(&buf, 64, &out), 1, "walk_reclen_zero");
+    store16(at + 16, 19);
+    assert_eq(_walk(&buf, 64, &out), 1, "walk_reclen_no_name");
+    store16(at + 16, 33);
+    assert_eq(_walk(&buf, 64, &out), 1, "walk_reclen_past_end");
+    assert_eq(_walk(&buf, 32 + 19, &out), 1, "walk_cut_header");
+    # A name with no NUL ends with its record, not with the next one's bytes.
+    _dirent(at, 24, "card9");
+    memset(at + 24, 65, 8);
+    assert_eq(_walk(&buf, 56, &out), 2, "walk_no_nul");
+    assert_eq(streq(out[1], "/d/card9"), 1, "walk_no_nul_name");
+    _dirent(at, 24, "car");
+    assert_eq(_walk(&buf, 56, &out), 1, "walk_short_name");
+    # The same with no NUL, before a record whose first byte finishes the word.
+    memcpy(at + 19, "car", 3);
+    store16(at + 16, 22);
+    memset(at + 22, 0, 42);
+    store64(at + 22, 100);
+    store16(at + 22 + 16, 24);
+    store8(at + 22 + 19, 120);
+    assert_eq(_walk(&buf, 32 + 22 + 24, &out), 1, "walk_short_name_no_nul");
+    # A record with no room for a name ends the walk, even with a good one after it.
+    store16(at + 16, 19);
+    _dirent(at + 19, 32, "card6");
+    assert_eq(_walk(&buf, 32 + 19 + 32, &out), 1, "walk_no_room_for_a_name");
+    # A header cut off after 16 bytes, with nothing mapped behind it: no read past the end.
+    var page = _agnodrm_scratch_new(16384);
+    _agnodrm_scratch_free(page + 12288, 4096);
+    memcpy(page + 12288 - 48, &buf, 48);
+    assert_eq(_walk(page + 12288 - 48, 48, &out), 1, "walk_stays_inside");
+    _agnodrm_scratch_free(page, 12288);
+    return 0;
+}
+
+# ================================================================
+# Memory
+# ================================================================
+
+# One round of what a poller does, everything it gets from `al`. Returns the number of queries
+# that answered. drm_open takes any character device that answers the version ioctl, and the
+# model answers for /dev/null.
+fn _round(al, dir): i64 {
+    var out: i64[8];
+    var ok = 0;
+    var t, n = drm_list_devices_a(al, &out, 8);
+    ok = ok + is_ok(t);
+    var t2, n2 = drm_list_render_nodes_a(al, &out, 8);
+    ok = ok + is_ok(t2);
+    var t3, fd = drm_open_a(al, "/dev/null");
+    ok = ok + is_ok(t3);
+    _fk_ver_calls = 0;
+    var t4, v = drm_get_driver_version_a(al, fd);
+    ok = ok + is_ok(t4);
+    var t5, c = drm_get_capability_a(al, fd, DRM_CAP_PRIME);
+    if (c == 500) { ok = ok + 1; }
+    var t7, dumb = drm_supports_dumb_buffer_a(al, fd);
+    ok = ok + dumb;
+    var t6, k = drm_list_connectors_a(al, fd, &out, 8);
+    if (k == 2) { ok = ok + 1; }
+    drm_close(fd);
+    # And the ways to fail, each with a message.
+    var e1, w1 = drm_open_a(al, "/dev/dri/no-such-node");
+    var e2, w2 = drm_open_a(al, 0);
+    var e3, w3 = drm_get_capability_a(al, 0 - 1, 1);
+    var e4, w4 = drm_list_connectors_a(al, fd, 0, 1);
+    _fk_cap_err = EIO;
+    var e5, w5 = drm_supports_dumb_buffer_a(al, fd);
+    _fk_cap_err = 0;
+    ok = ok + is_err_result(e1) + is_err_result(e2) + is_err_result(e4) + is_err_result(e5);
+    return ok;
+}
+
+fn test_memory(al): i64 {
+    println("-- memory --");
+    _fk_reset();
+    # Any answer but 0 is a yes.
+    _fk_dumb = 2;
+    var dt, dumb = drm_supports_dumb_buffer(77);
+    assert_eq(dumb, 1, "cap_dumb_yes");
+    _fk_dumb = 0;
+    dt, dumb = drm_supports_dumb_buffer(77);
+    assert_eq(is_ok(dt), 1, "cap_dumb_no_ok");
+    assert_eq(dumb, 0, "cap_dumb_no");
+    _fk_dumb = 1;
+    _fk_add(1, 10, 1, 1, 40);
+    _fk_add(2, 11, 1, 1, 70);
+    var dir = _numbered("/tmp/agnodrm-mem-", sys_getpid());
+    assert_eq(xmkdir(dir, 0x1C0), 0, "mem_fx_mkdir");
+    var p = str_builder_new();
+    str_builder_add_cstr(p, dir);
+    str_builder_add_cstr(p, "/");
+    dir = str_cstr(str_builder_build(p));
+    _touch(dir, "card0");
+    _touch(dir, "renderD128");
+    _drm_dri_dir = dir;
+
+    # A thousand rounds from an arena, reset after each: the global heap does not move.
+    var arena = arena_allocator(65536);
+    _round(arena, dir);
+    reset_via(arena);
+    var before = alloc_used();
+    var bad = 0;
+    var i = 0;
+    while (i < 1000) {
+        if (_round(arena, dir) != 11) { bad = bad + 1; }
+        reset_via(arena);
+        i = i + 1;
+    }
+    assert_eq(bad, 0, "mem_rounds_answer");
+    assert_eq(alloc_used() - before, 0, "mem_arena_rounds_no_growth");
+
+    # An arena with no room: every query is an Err with no memory behind it, not a crash.
+    var tiny = arena_allocator(8);
+    var out: i64[8];
+    var t, v = drm_get_driver_version_a(tiny, 77);
+    assert_eq(is_err_result(t), 1, "mem_full_version");
+    assert_eq(drm_syserr_errno(v), ENOMEM, "mem_full_version_errno");
+    var t2, v2 = drm_open_a(tiny, 0);
+    assert_eq(v2, drm_syserr_pack(DRM_ERR_INVALID_ARGUMENT, EINVAL), "mem_full_open_packed");
+
+    # The plain forms take memory for a result or a message, and for nothing else.
+    before = alloc_used();
+    i = 0;
+    while (i < 1000) {
+        var t3, fd = drm_open("/dev/null");
+        var t4, c = drm_get_capability(fd, DRM_CAP_PRIME);
+        drm_supports_dumb_buffer(fd);
+        drm_close(fd);
+        i = i + 1;
+    }
+    assert_eq(alloc_used() - before, 0, "mem_open_and_cap_take_none");
+
+    _drm_dri_dir = 0;
+    _rm(dir, "card0");
+    _rm(dir, "renderD128");
+    assert_eq(xrmdir(dir), 0, "mem_fx_rmdir");
+    return 0;
+}
+
+# Way `what` for a query to fail, asked for with Allocator `al`.
+fn _fail(al, what): i64 {
+    var out: i64[4];
+    if (what == 0) { return drm_list_devices_a(al, 0, 2); }
+    if (what == 1) { _drm_dri_dir = "/tmp/agnodrm-no-such-directory/"; return drm_list_devices_a(al, &out, 4); }
+    if (what == 2) { _drm_dri_dir = "/dev/null/"; return drm_list_render_nodes_a(al, &out, 4); }
+    if (what == 3) { return drm_open_a(al, 0); }
+    if (what == 4) { return drm_open_a(al, "/dev/dri/no-such-node"); }
+    if (what == 5) { _fk_ver_err_at = 1; return drm_open_a(al, "/dev/null"); }
+    if (what == 6) { _fk_ver_err_at = 1; return drm_get_driver_version_a(al, 77); }
+    if (what == 7) { _fk_ver_err_at = 2; return drm_get_driver_version_a(al, 77); }
+    if (what == 8) { _fk_cap_err = EIO; return drm_get_capability_a(al, 77, DRM_CAP_PRIME); }
+    if (what == 9) { _fk_cap_err = EIO; return drm_supports_dumb_buffer_a(al, 77); }
+    if (what == 10) { return drm_list_connectors_a(al, 77, 0, 1); }
+    if (what == 11) { _fk_res_err = EACCES; return drm_list_connectors_a(al, 77, &out, 4); }
+    _fk_err[0] = ENODEV;
+    return drm_list_connectors_a(al, 77, &out, 4);
+}
+
+# Each of those leaves one block behind, its Err, and that is from the caller's Allocator.
+fn test_errs_are_the_callers(al): i64 {
+    println("-- whose memory an Err is in --");
+    var what = 0;
+    while (what <= 12) {
+        _fk_reset();
+        _fk_add(1, 10, 1, 1, 4);
+        _ca_arm(0, 0);
+        var before = alloc_used();
+        var t, v = _fail(al, what);
+        _drm_dri_dir = 0;
+        assert_eq(is_err_result(t), 1, "err_is_err");
+        assert_eq(_ca_live, 1, "err_one_block");
+        assert_eq(alloc_used() - before, _ca_heap, "err_nothing_beside_it");
+        free_via(al, v);
+        assert_eq(_ca_live, 0, "err_given_back");
+        what = what + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# Names
+# ================================================================
+
+# drm_connector_enum_list, drivers/gpu/drm/drm_connector.c, by number.
+fn test_connector_names(): i64 {
+    println("-- connector type names --");
+    var want: i64[22];
+    want[0] = "Unknown"; want[1] = "VGA"; want[2] = "DVI-I"; want[3] = "DVI-D"; want[4] = "DVI-A";
+    want[5] = "Composite"; want[6] = "SVIDEO"; want[7] = "LVDS"; want[8] = "Component"; want[9] = "DIN";
+    want[10] = "DP"; want[11] = "HDMI-A"; want[12] = "HDMI-B"; want[13] = "TV"; want[14] = "eDP";
+    want[15] = "Virtual"; want[16] = "DSI"; want[17] = "DPI"; want[18] = "Writeback"; want[19] = "SPI";
+    want[20] = "USB"; want[21] = "Unknown";
+    var i = 0;
+    while (i < 22) {
+        assert_streq(drm_connector_type_str(i), want[i], "type_name");
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ================================================================
+# The real kernel
+# ================================================================
+
+# The first line of /sys/class/drm/<card>-<type>-<type_id>/<file> into `buf`. Returns its length,
+# or -1 when there is no such file.
+fn _sys_line(card, c, file, buf, cap): i64 {
+    var p = str_builder_new();
+    str_builder_add_cstr(p, "/sys/class/drm/");
+    str_builder_add_cstr(p, card);
+    str_builder_add_cstr(p, "-");
+    str_builder_add_cstr(p, drm_connector_type_str(drm_conninfo_type(c)));
+    str_builder_add_cstr(p, "-");
+    str_builder_add_int(p, drm_conninfo_type_id(c));
+    str_builder_add_cstr(p, "/");
+    str_builder_add_cstr(p, file);
+    var n = file_read_all(str_cstr(str_builder_build(p)), buf, cap - 1);
+    if (n < 0) { return 0 - 1; }
+    store8(buf + n, 0);
+    var i = 0;
+    while (i < n) {
+        if (load8(buf + i) == 10) { store8(buf + i, 0); break; }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn _status_name(status): i64 {
+    if (status == DRM_CONNECTED) { return "connected"; }
+    if (status == DRM_DISCONNECTED) { return "disconnected"; }
+    return "unknown";
+}
+
+fn test_real(): i64 {
+    println("-- this host's DRM --");
+    _drm_ioctl_fn = 0;
+    var cards: i64[16];
+    var conns: i64[64];
+    var line[256];
+    var t, n = drm_list_devices(&cards, 16);
+    if (is_err_result(t) == 1) {
+        assert_eq(drm_syserr_kind(n), DRM_ERR_NOT_SUPPORTED, "real_no_dri");
+        return 0;
+    }
+    var i = 0;
+    while (i < n) {
+        var path = cards[i];
+        i = i + 1;
+        var ot, fd = drm_open(path);
+        if (is_err_result(ot) == 1) { continue; }
+        var ct, k = drm_list_connectors(fd, &conns, 64);
+        drm_close(fd);
+        if (is_err_result(ct) == 1) {
+            assert_eq(drm_syserr_errno(k), ENOTTY, "real_connectors_only_emulated");
+            continue;
+        }
+        var j = 0;
+        while (j < k) {
+            var c = conns[j];
+            j = j + 1;
+            # An older kernel has no connector_id file, and one unplugged since is gone.
+            if (_sys_line(path + 9, c, "connector_id", &line, 256) > 0) {
+                assert_streq(&line, _numbered("", drm_conninfo_id(c)), "real_connector_id");
+            }
+            if (_sys_line(path + 9, c, "status", &line, 256) > 0) {
+                assert_streq(&line, _status_name(drm_conninfo_status(c)), "real_status");
+            }
+            var m = drm_conninfo_preferred_mode(c);
+            if (m != 0) {
+                if (_sys_line(path + 9, c, "modes", &line, 256) > 0) {
+                    assert_streq(&line, drm_modeinfo_name(m), "real_first_mode");
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+# ================================================================
+# Scratch memory is given back
+# ================================================================
+
+# Bytes this process has mapped, its stack aside, from /proc/self/maps, whose lines read
+# "<start>-<end> <perms> ... <name>". The heap is one 256 MiB mapping made at the start, and
+# takes little of it, so what is mapped later and stays is scratch nobody gave back.
+var _maps_text: i64[8192];
+
+fn _mapped_bytes(): i64 {
+    var n = file_read_all("/proc/self/maps", &_maps_text, 65536);
+    assert(n > 0 && n < 65536, "maps_read_whole");
+    var total = 0;
+    var i = 0;
+    while (i < n) {
+        var ends: i64[2];
+        var k = 0;
+        while (k < 2) {
+            ends[k] = 0;
+            while (_agnodrm_json_hex(load8(&_maps_text + i)) >= 0) {
+                ends[k] = ends[k] * 16 + _agnodrm_json_hex(load8(&_maps_text + i));
+                i = i + 1;
+            }
+            i = i + 1;
+            k = k + 1;
+        }
+        var skip = 0;
+        while (i < n) {
+            var c = load8(&_maps_text + i);
+            i = i + 1;
+            if (c == 10) { break; }
+            if (c == 91) { skip = load8(&_maps_text + i) == 115; }      # "[stack]"
+        }
+        if (skip == 0) { total = total + ends[1] - ends[0]; }
+    }
+    return total;
+}
+
+fn main(): i64 {
+    alloc_init();
+    println("================================================================");
+    println("  agnodrm DRM queries");
+    println("================================================================");
+    var al = allocator_new(&_ca_alloc, &_ca_realloc, &_ca_free, &_ca_reset, 0);
+    var mapped = _mapped_bytes();
+    test_abi();
+    test_connectors(al);
+    test_connector_limits(al);
+    test_version(al);
+    test_verinfo_json();
+    test_nodes(al);
+
+    _fk_reset();
+    _fk_add(1, 10, 1, 1, 4);
+    _fk_add(2, 11, 1, 1, 70);
+    _refuse_each(al, 0, 2);
+    _refuse_each(al, 1, 1);
+
+    test_memory(al);
+    test_errs_are_the_callers(al);
+    test_connector_names();
+    test_real();
+    println("-- scratch memory --");
+    assert_eq(_mapped_bytes() - mapped, 0, "scratch_all_given_back");
+    println("");
+    var f = assert_summary();
+    if (f > 0) { return 1; }
+    return 0;
+}
+var r = main();
+sys_exit(r);

@@ -9,16 +9,18 @@ _Current version, module count, sizes, and in-flight work live in [`docs/develop
 ## Architecture
 
 ```
+Consumer:
+  soorat            ──→ agnodrm[drm]                 (GPU rendering)
+
 Intended consumers:
   ai-hwaccel, mabda ──→ agnodrm[udev,drm]            (GPU detection, compute)
   yukti             ──→ agnodrm[udev]                (device hotplug)
-  soorat            ──→ agnodrm[drm]                 (GPU rendering)
   nein              ──→ agnodrm[netns]               (network namespaces)
   argonaut          ──→ agnodrm[journald,bootloader] (init system)
   ark               ──→ agnodrm[fuse,update]         (package management)
 ```
 
-None of these is wired yet: see the [Forward plan](docs/development/roadmap.md#forward-plan).
+The intended ones are not wired yet: see the [Forward plan](docs/development/roadmap.md#forward-plan).
 
 ## Modules (9)
 
@@ -27,7 +29,7 @@ None of these is wired yet: see the [Forward plan](docs/development/roadmap.md#f
 | error | core | Unified error type with errno mapping, packed + heap dual encoding |
 | util | core | Shared helpers: subprocess capture, exclusive temp files, read/write, fsync |
 | udev | core | Device enumeration via udevadm |
-| drm | core | DRM/KMS device enumeration, version and capability ioctls |
+| drm | core | DRM/KMS cards and render nodes, driver version, capabilities, connectors and their modes |
 | journald | deferred | Systemd journal structured log send/query |
 | netns | deferred | Network namespace create/destroy, veth, nftables |
 | bootloader | deferred | systemd-boot/GRUB detection, BLS entries, cmdline validation |
@@ -40,16 +42,20 @@ The trust, security, syscall and logging modules of the former agnosys moved to 
 
 ## Limits
 
-- **Linux is the implementation.** On agnos the device calls answer "none" or `not_supported`: see the platform matrix.
-- **DRM is enumeration and two ioctls,** version and capability. There is no mode-setting. `drm_list_devices` lists `card*`
-  nodes, not render nodes.
+- **Linux is the implementation.** The bundles also compile for agnos, Windows and macOS, where the device calls answer "none" or
+  `not_supported`: see the platform matrix.
+- **DRM is read only.** There is no mode-setting. `drm_list_connectors` gives each connector's modes and the one the display
+  prefers, not the mode it is showing, and it reports what the kernel last detected without asking it to look again.
 - **Boot entries can be read, not trusted.** The cmdline validator is a denylist, and for a UKI or an EFI program `options`
   is at most part of the story: see `bootloader_entry_boot_kind`.
 - **The A/B update flow cannot run yet.** `update_apply` needs `agnos.slot=` on the kernel cmdline, and nothing emits it. The
   flow is tested against a model of the boot, not against real firmware.
 - **Updates are not authenticated.** The sha256 catches a corrupt image, not a forged one.
-- **Not thread-safe, and `alloc` never frees.** Parsers use static buffers, and results stay in the heap for the life of the
-  process, so a long-lived poller grows.
+- **Not thread-safe.** The tools' deadline, the temp-file counter and the boot denylist belong to the whole process.
+- **Results come from `alloc`, which never frees,** so a long-lived poller grows unless it bounds them. Every DRM query has an `_a`
+  form that takes an Allocator, an arena for one. Any other call can run inside cyrius's `alloc_push` / `alloc_pop`, which send
+  its results to an arena too.
+- **Three old names collide with sigil's.** A program that uses both defines `AGNODRM_PREFIXED_ONLY`: see below.
 
 ## Build
 
@@ -67,16 +73,19 @@ scripts/audit.sh                          # full local quality run (14 gates, as
 
 Two bundles ship, and a dependency picks one. `cyrius deps` reads the bundle's `.deps` sidecar for the stdlib leaves it needs.
 
+**cyrius 6.7.23 or newer.** On 6.7.10 to 6.7.22 a program builds as long as it does not call `drm_verinfo_to_json` or
+`update_state_to_json`. Below 6.7.10 neither bundle builds, and the error says why.
+
 | Bundle | Modules | Size |
 |---|---|---|
-| `dist/agnodrm-core.cyr` | error + util + udev + drm | ~60 KB |
-| `dist/agnodrm.cyr` | all nine | ~270 KB |
+| `dist/agnodrm-core.cyr` | error + util + udev + drm | ~84 KB |
+| `dist/agnodrm.cyr` | all nine | ~307 KB |
 
 ```toml
 # cyrius.cyml
 [deps.agnodrm]
 git = "https://github.com/MacCracken/agnodrm.git"
-tag = "1.8.0"
+tag = "1.9.0"
 modules = ["dist/agnodrm-core.cyr"]
 ```
 
@@ -93,6 +102,13 @@ fn main(): i64 {
 }
 var r = main();
 sys_exit(r);
+```
+
+With sigil in the same program, leave out the three names both libraries have:
+
+```toml
+[build]
+defines = ["AGNODRM_PREFIXED_ONLY"]
 ```
 
 See [`docs/development/capacity-baseline.md`](docs/development/capacity-baseline.md) for the full compiler-table footprint.
@@ -114,6 +130,8 @@ dist staleness → lockfile
 | Capability map staleness | [`scripts/gen-capability-map.sh`](scripts/gen-capability-map.sh) `--check` |
 | Capacity (<85% all tables) | `cyrius capacity --check src/main.cyr` |
 | Fmt drift | `cyrfmt <file>` output must match the committed file (**not** `cyrius fmt` — it rewrites in place and prints nothing) |
+| Windows and macOS builds | `scripts/audit.sh --cross-build <source...>` |
+| Names shared with sigil | `scripts/audit.sh --check-names` |
 | Tests | `cyrius test` |
 | Fuzz (10 harnesses) | `fuzz/*.fcyr` under `timeout 10` |
 | Benchmarks (23 across 7 groups) | `tests/bcyr/bench_all.bcyr` |

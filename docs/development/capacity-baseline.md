@@ -13,6 +13,8 @@
 
 Numbers come from `CYRIUS_STATS=1 cyrius build <src> <out>`.
 
+> **Refresh note (1.9.0, 2026-12-24, Cyrius 6.7.24).** `src/main.cyr`: fn_table 1,148 / 131,072, identifiers 29,372 / 8,388,608, var_table 562 / 1,048,576, fixup_table 1,570 / 1,048,576, string_data 5,001 / 2,097,152, code_size 213,360 / 67,108,864, fn_name_hash 1,148 / 4,096 slots (28%), max probe 4. All under the 85% gate. The stdlib brought by the pin and the new DRM queries both add functions.
+>
 > **Refresh note (1.7.2, 2026-11-05, Cyrius 6.7.18).** `src/main.cyr`: fn_table 891 / 131,072, identifiers 22,881 / 8,388,608, var_table 504 / 1,048,576, fixup_table 1,319 / 1,048,576, string_data 4,527 / 2,097,152, code_size 220,536 / 67,108,864, fn_name_hash 891 / 4,096 slots (22%), max probe 4. All under the 85% gate.
 >
 > **Refresh note (1.7.1, 2026-11-05, Cyrius 6.7.18).** The gate build now measures as below. No ceiling moved.

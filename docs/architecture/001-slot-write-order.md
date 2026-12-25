@@ -10,7 +10,7 @@ and a review's injected power cuts found a rollback that booted the bad slot wit
 - **`BootNext`** outranks everything and is spent by the boot that uses it. Nothing here touches `BootOrder`.
 - **The marker** is what commits a move. It was written for argonaut to read, but **nothing reads it yet**: at 1.7.3 no
   repo in the workspace reads `next-slot`, emits `agnos.slot=` or creates the `AGNOS-A` / `AGNOS-B` boot entries. This
-  document is the design that boot stack has to meet, not a description of one. See the roadmap's 1.9.x.
+  document is the design that boot stack has to meet, not a description of one. See the roadmap's 1.10.x.
 - **The state file** records what is known: the slot the next boot is meant to reach, the pending image, and whether a
   good slot is behind it.
 

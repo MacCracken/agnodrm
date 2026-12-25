@@ -63,6 +63,7 @@ enum UpdateLimits {
 # Atomic file write
 # ================================================================
 
+#ifdef CYRIUS_TARGET_LINUX
 # Under AGNODRM_POWERCUT every durable write of the A/B flows calls _update_cut: the state
 # and the marker here, the firmware and the slot at their calls. Only
 # tests/tcyr/test_powercut.tcyr sets that and defines it, so no shipped build and no bundle
@@ -94,6 +95,7 @@ fn _update_commit_tmp(fd, tmppath, dst, mode): i64 {
     #endif
     return Ok(0);
 }
+#endif
 
 # Atomically write data to a file path. Writes to a temp file first,
 # then renames to the target path. A target that exists keeps its permission bits, and
@@ -104,10 +106,10 @@ fn _update_commit_tmp(fd, tmppath, dst, mode): i64 {
 # data_len: number of bytes to write.
 # Returns Result: Ok(0) or Err.
 fn update_atomic_write(path, data, data_len): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("atomic file write (temp-file + Linux fsync/rename)");  # agnos: no A/B update
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("atomic file write (temp-file + Linux fsync/rename)");  # the A/B flow is Linux only
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (path == 0) {
         return drm_err_invalid_argument("atomic_write path is null");
     }
@@ -171,10 +173,10 @@ fn _update_copy_fd(src_fd, dst_fd): i64 {
 # executable (audit F-32).
 # Returns Result: Ok(bytes_copied) or Err.
 fn update_atomic_copy(src, dst): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("atomic file copy (temp-file + Linux fsync/rename)");  # agnos: no A/B update
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("atomic file copy (temp-file + Linux fsync/rename)");  # the A/B flow is Linux only
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (src == 0) { return drm_err_invalid_argument("atomic_copy src is null"); }
     if (dst == 0) { return drm_err_invalid_argument("atomic_copy dst is null"); }
 
@@ -187,10 +189,10 @@ fn update_atomic_copy(src, dst): i64 {
     var mode = _agnodrm_file_mode(dst);
     var born = mode;
     if (mode < 0) {
-        var st = alloc(STAT_BUFSZ);
+        var st[STAT_BUFSZ];
         born = 0x1A4;  # mode 0644
-        if (sys_fstat(src_fd, st) == 0) {
-            mode = load32(st + STAT_MODE) & 0x1FF;
+        if (sys_fstat(src_fd, &st) == 0) {
+            mode = load32(&st + STAT_MODE) & 0x1FF;
             born = mode;
         }
     }
@@ -409,10 +411,14 @@ fn update_channel_str(channel): i64 {
 # (asymmetric — getter is `rollback_available`) stays as a thin
 # wrapper. `previous` is the version on the slot left behind, known
 # once an image is confirmed over it, or 0.
+#
+# The JSON writers, update_state_to_json(s, sb) and update_state_to_json_a(al, s, sb), are
+# derived from the fields. That JSON is for diagnostics: the state file has its own writer.
 # ================================================================
 
 #derive(accessors)
-struct update_state { slot; version; pending; rollback_available; boot_count; previous; }
+#derive(Serialize, writer)
+struct update_state { slot; version: cstring; pending: cstring; rollback_available; boot_count; previous: cstring; }
 
 fn update_state_new(slot, version): i64 {
     var s = alloc(48);
@@ -428,25 +434,6 @@ fn update_state_new(slot, version): i64 {
 # 1.0 API preservation — `set_rollback` (asymmetric) delegates
 # through `set_rollback_available`.
 fn update_state_set_rollback(s, val): i64 { return update_state_set_rollback_available(s, val); }
-
-# Hand-rolled JSON serializer — cstring fields; see roadmap.md V1.1.12.
-fn update_state_to_json(s, sb): i64 {
-    str_builder_add_cstr(sb, "{\"slot\":");
-    str_builder_add_int(sb, update_state_slot(s));
-    str_builder_add_cstr(sb, ",\"version\":");
-    agnodrm_json_emit_cstr_or_null(sb, update_state_version(s));
-    # `pending` holds a cstring (the pending version, or 0), like `version`.
-    # Through 1.6.1 it went through str_builder_add_int, so a pending update
-    # serialized as the heap address of its version string.
-    str_builder_add_cstr(sb, ",\"pending\":");
-    agnodrm_json_emit_cstr_or_null(sb, update_state_pending(s));
-    str_builder_add_cstr(sb, ",\"rollback_available\":");
-    str_builder_add_int(sb, update_state_rollback_available(s));
-    str_builder_add_cstr(sb, ",\"boot_count\":");
-    str_builder_add_int(sb, update_state_boot_count(s));
-    str_builder_add_cstr(sb, "}");
-    return 0;
-}
 
 # ================================================================
 # UpdateConfig struct — 7 fields * 8 = 56 bytes.
@@ -598,10 +585,10 @@ fn _update_scan_cmdline(p, n): i64 {
 # it has no agnos.slot= token, or Err for one that cannot be read as a slot. A cmdline
 # too long to read whole is an Err, since a conflicting token could be past the cut.
 fn _update_cmdline_slot(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return Ok(0);            # agnos has no /proc/cmdline
+    #ifndef CYRIUS_TARGET_LINUX
+    return Ok(0);            # no /proc/cmdline off Linux
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var fd = sys_open(_update_path("/proc/cmdline"), O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) { return Ok(0); }
     var cap = UPDATE_CMDLINE_MAX + 1;
@@ -635,10 +622,10 @@ fn _update_cmdline_slot(): i64 {
 # boot goes, not where this one came from, so it is wrong between a switch and the
 # reboot and after a firmware fallback. update_apply does not use them.
 fn update_get_current_slot(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("current boot slot (/proc/cmdline agnos.slot=)");  # agnos: no /proc/cmdline
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("current boot slot (/proc/cmdline agnos.slot=)");  # the A/B flow is Linux only
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     var cmd_t, cmd_v = _update_cmdline_slot();
     if (is_err_result(cmd_t) == 1) { return Err(cmd_v); }
     if (cmd_v != 0) { return Ok(cmd_v); }
@@ -814,10 +801,10 @@ fn _update_parse_state(buf, n): i64 {
 # Returns Result: Ok(state_ptr) or Err. A failed open keeps its errno, which is how
 # _update_load_or_new tells a missing file from an unreadable one.
 fn update_load_state(path): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("load update state (/var/lib/agnos A/B state file)");  # agnos: no A/B update subsystem
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("load update state (/var/lib/agnos A/B state file)");  # the A/B flow is Linux only
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (path == 0) { return drm_err_invalid_argument("state path is null"); }
 
     var fd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
@@ -931,10 +918,10 @@ fn update_verify_manifest(manifest): i64 {
 # Supports local file paths and file:// URLs only.
 # Future: Mac/Windows will need platform-specific fetch (NSURLSession, WinHTTP).
 fn update_check(config, current_version): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("update check (Linux manifest file read)");  # agnos: no A/B update subsystem
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("update check (Linux manifest file read)");  # the A/B flow is Linux only
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (config == 0) { return drm_err_invalid_argument("config is null"); }
     if (current_version == 0) { return drm_err_invalid_argument("current_version is null"); }
 
@@ -1034,15 +1021,15 @@ fn _update_verify_image(image, expected): i64 {
 # Refuse an image file that is not a regular file of the size the manifest gives. A size
 # of 0 means the manifest gave none. Returns Result: Ok(0) or Err.
 fn _update_check_image_file(image, size): i64 {
-    var st = alloc(STAT_BUFSZ);
-    if (xstat(image, st) != 0) {
+    var st[STAT_BUFSZ];
+    if (xstat(image, &st) != 0) {
         return drm_err_invalid_argument("update image cannot be read");
     }
-    if ((load32(st + STAT_MODE) & 0xF000) != 0x8000) {   # S_IFREG
+    if ((load32(&st + STAT_MODE) & 0xF000) != 0x8000) {   # S_IFREG
         return drm_err_invalid_argument("update image is not a regular file");
     }
     if (size != 0) {
-        if (load64(st + STAT_SIZE) != size) {
+        if (load64(&st + STAT_SIZE) != size) {
             return drm_err_invalid_argument("update image is not the size the manifest gives");
         }
     }
@@ -1055,10 +1042,10 @@ fn _update_check_image_file(image, size): i64 {
 fn _update_aim_marker(slot): i64 {
     var marker = _update_path("/var/lib/agnos/next-slot");
     var suffix = update_slot_suffix(slot);
-    var old = alloc(16);
-    var old_len = file_read_all(marker, old, 16);
+    var old[16];
+    var old_len = file_read_all(marker, &old, 16);
     if (old_len == strlen(suffix)) {
-        if (memeq(old, suffix, old_len) == 1) { return Ok(0); }
+        if (memeq(&old, suffix, old_len) == 1) { return Ok(0); }
     }
     var res_t, res_v = update_atomic_write(marker, suffix, strlen(suffix));
     if (is_err_result(res_t) == 1) { return Err(res_v); }
@@ -1094,10 +1081,10 @@ fn _update_hold_boot(slot): i64 {
 # Afterwards the image is pending, and rollback_available stays clear until
 # update_switch_slot leaves a good slot behind.
 fn update_apply(config, manifest): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("apply update to inactive slot (dd to block device)");  # agnos: no A/B slots
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("apply update to inactive slot (dd to block device)");  # the A/B flow is Linux only
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (config == 0) { return drm_err_invalid_argument("config is null"); }
     if (manifest == 0) { return drm_err_invalid_argument("manifest is null"); }
 
@@ -1133,8 +1120,8 @@ fn update_apply(config, manifest): i64 {
         return drm_err_invalid_argument("target slot has no device");
     }
     # dd would create a missing one as a plain file, and report success.
-    var devst = alloc(STAT_BUFSZ);
-    if (xstat(target_dev, devst) != 0) {
+    var devst[STAT_BUFSZ];
+    if (xstat(target_dev, &devst) != 0) {
         return drm_err_invalid_argument("target slot device does not exist");
     }
 
@@ -1490,10 +1477,10 @@ fn _update_roll_back(config, state, keep_pending): i64 {
 # forward would keep the trial armed against the good slot. If the image never booted and
 # the host still runs the good slot, it stays pending and can be switched to again.
 fn update_switch_slot(config, slot): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("switch active slot (efibootmgr --bootnext)");  # agnos: no efibootmgr
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("switch active slot (efibootmgr --bootnext)");  # the A/B flow is Linux only
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (config == 0) { return drm_err_invalid_argument("config is null"); }
     if (slot != SLOT_A) {
         if (slot != SLOT_B) { return drm_err_invalid_argument("slot is neither A nor B"); }
@@ -1543,10 +1530,10 @@ fn update_switch_slot(config, slot): i64 {
 # 1.7.1 this took "not state.slot" as the slot to return to, which there is the image
 # just written (audit F-15).
 fn update_rollback(config): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("rollback to previous slot (argonaut + efibootmgr)");  # agnos: no A/B slots
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("rollback to previous slot (argonaut + efibootmgr)");  # the A/B flow is Linux only
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (config == 0) { return drm_err_invalid_argument("config is null"); }
 
     var state_file = update_config_state_file(config);

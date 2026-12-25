@@ -1,0 +1,306 @@
+# test_targets.tcyr — what this library answers on the target it was built for.
+#
+# The first part is the same everywhere, but for a loader entries directory on Windows: errors,
+# parsers, validators and JSON. The second is the platform matrix
+# (docs/architecture/002-platform-matrix.md): off Linux a question with an honest answer gets it,
+# and a request that cannot be carried out is not_supported.
+#
+# `cyrius test` runs it on Linux. For Windows: cyrius build --win tests/tcyr/test_targets.tcyr
+# build/test_targets.exe, and run that on Windows or under wine. scripts/audit.sh does so when
+# there is a wine.
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/tagged.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/process.cyr"
+include "lib/fs.cyr"
+include "lib/fnptr.cyr"
+include "lib/assert.cyr"
+
+include "src/error.cyr"
+include "src/util.cyr"
+include "src/udev.cyr"
+include "src/drm.cyr"
+include "src/journald.cyr"
+include "src/netns.cyr"
+include "src/bootloader.cyr"
+include "src/update.cyr"
+include "src/fuse.cyr"
+
+fn test_errno(): i64 {
+    println("-- errno --");
+    # The numbers this target's own syscalls answer with: include/uapi/asm-generic/errno.h,
+    # and the macOS SDK's sys/errno.h.
+    #ifdef CYRIUS_TARGET_MACOS
+    assert_eq(EAGAIN, 35, "errno_eagain");
+    assert_eq(ENOSYS, 78, "errno_enosys");
+    assert_eq(ENOTEMPTY, 66, "errno_enotempty");
+    assert_eq(ELOOP, 62, "errno_eloop");
+    assert_eq(ETIMEDOUT, 60, "errno_etimedout");
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    assert_eq(EAGAIN, 11, "errno_eagain");
+    assert_eq(ENOSYS, 38, "errno_enosys");
+    assert_eq(ENOTEMPTY, 39, "errno_enotempty");
+    assert_eq(ELOOP, 40, "errno_eloop");
+    assert_eq(ENODATA, 61, "errno_enodata");
+    assert_eq(EOVERFLOW, 75, "errno_eoverflow");
+    assert_eq(EMSGSIZE, 90, "errno_emsgsize");
+    assert_eq(EOPNOTSUPP, 95, "errno_eopnotsupp");
+    assert_eq(EADDRINUSE, 98, "errno_eaddrinuse");
+    assert_eq(ENOBUFS, 105, "errno_enobufs");
+    assert_eq(ETIMEDOUT, 110, "errno_etimedout");
+    assert_eq(ECONNREFUSED, 111, "errno_econnrefused");
+    #endif
+    assert_eq(EPERM, 1, "errno_eperm");
+    assert_eq(ENOENT, 2, "errno_enoent");
+    assert_eq(EINVAL, 22, "errno_einval");
+    assert_eq(ERANGE, 34, "errno_erange");
+    var t, v = drm_err_from_errno(ENOSYS);
+    assert_eq(is_err_result(t), 1, "errno_mapped_err");
+    assert_eq(drm_syserr_kind(v), DRM_ERR_NOT_SUPPORTED, "errno_mapped_kind");
+    return 0;
+}
+
+# A sha256 in form: 64 hex digits.
+fn _targets_sha(): i64 { return "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"; }
+
+# "agnodrm-targets-<pid>" and `tail`, a name for this run in the current directory.
+fn _targets_name(tail): i64 {
+    var p = str_builder_new();
+    str_builder_add_cstr(p, "agnodrm-targets-");
+    str_builder_add_int(p, sys_getpid());
+    str_builder_add_cstr(p, tail);
+    return str_cstr(str_builder_build(p));
+}
+
+fn test_portable(): i64 {
+    println("-- parsers and validators --");
+    var v = drm_verinfo_new(3, 61, 0, "amdgpu", 0, "a\"b");
+    var sb = str_builder_new();
+    drm_verinfo_to_json(v, sb);
+    var want = "{\"major\":3,\"minor\":61,\"patch\":0,\"name\":\"amdgpu\",\"date\":null,\"desc\":\"a\\\"b\"}";
+    assert_streq(str_cstr(str_builder_build(sb)), want, "json");
+
+    var ok_t, ok_v = bootloader_validate_kernel_cmdline("root=/dev/sda2 quiet");
+    assert_eq(is_ok(ok_t), 1, "cmdline_ok");
+    var no_t, no_v = bootloader_validate_kernel_cmdline("quiet rd.break");
+    assert_eq(is_err_result(no_t), 1, "cmdline_refused");
+    # A word longer than the validator's stack buffer goes through scratch memory.
+    var long = alloc(400);
+    memcpy(long, "init=/", 6);
+    memset(long + 6, 97, 300);
+    memcpy(long + 306, "/sh", 4);
+    var lg_t, lg_v = bootloader_validate_kernel_cmdline(long);
+    assert_eq(is_err_result(lg_t), 1, "cmdline_long_word_refused");
+    memcpy(long + 306, "/ok", 4);
+    var lk_t, lk_v = bootloader_validate_kernel_cmdline(long);
+    assert_eq(is_ok(lk_t), 1, "cmdline_long_word_ok");
+
+    assert_eq(update_compare_versions("2026.9.1", "2026.10.0"), VER_LESS, "version_compare");
+    var keys: i64[1];
+    keys[0] = "RUN";
+    var ud_t, ud_v = udev_validate_rule(&keys, 1);
+    assert_eq(is_err_result(ud_t), 1, "udev_rule_refused");
+    keys[0] = "KERNEL";
+    var uk_t, uk_v = udev_validate_rule(&keys, 1);
+    assert_eq(is_ok(uk_t), 1, "udev_rule_ok");
+    assert_streq(drm_connector_type_str(DRM_CONN_HDMIA), "HDMI-A", "connector_name");
+
+    # An exclusive temp: made once, and never over a name that is there.
+    var base = _targets_name("");
+    var path = 0;
+    var fd = agnodrm_tmp_create(base, &path);
+    assert(fd >= 0, "tmp_created");
+    assert_eq(_agnodrm_create_exclusive(path, 0x180), 0 - EEXIST, "tmp_taken_refused");
+    sys_close(fd);
+    assert_eq(xunlink(path), 0, "tmp_removed");
+    return 0;
+}
+
+# A parser or validator of each module the first part does not reach.
+fn test_portable_others(): i64 {
+    println("-- the other modules' parsers and validators --");
+    var t, v = udev_parse_udevadm_info("P: /devices/one\nU: drm\nN: dri/card0\n");
+    assert_eq(is_ok(t), 1, "udev_parse_ok");
+    assert_streq(udev_devinfo_devnode(v), "/dev/dri/card0", "udev_parse_node");
+    t, v = journald_parse_json(str_from("{\"MESSAGE\":\"up\",\"PRIORITY\":\"3\"}"));
+    assert_eq(is_ok(t), 1, "journald_parse_ok");
+    assert_eq(str_eq(journald_entry_message(v), str_from("up")), 1, "journald_parse_message");
+    assert_eq(journald_entry_priority(v), JOURNAL_ERR, "journald_parse_priority");
+    t, v = netns_validate_config(netns_config_new("web", "10.0.0.2", "10.0.0.1", 30, 0));
+    assert_eq(is_ok(t), 1, "netns_config_ok");
+    t, v = netns_validate_config(netns_config_new("a b", "10.0.0.2", "10.0.0.1", 30, 0));
+    assert_eq(is_err_result(t), 1, "netns_config_refused");
+    var pol = netns_fw_policy_new(FW_DROP, FW_ACCEPT);
+    var rules: i64[1];
+    rules[0] = netns_fw_rule_new(TRAFFIC_INBOUND, PROTO_TCP, 443, "0.0.0.0", FW_ACCEPT, "https");
+    netns_fw_policy_set_rules(pol, &rules, 1);
+    assert(strstr(netns_render_nftables_ruleset(pol), "dport 443") >= 0, "netns_ruleset");
+    var m = update_manifest_new("2026.2.1", CHAN_STABLE, "2026-02-01");
+    t, v = update_verify_manifest(m);
+    assert_eq(is_err_result(t), 1, "update_manifest_empty_refused");
+    vec_push(update_manifest_files(m), update_file_new("/x.img", _targets_sha(), 8));
+    t, v = update_verify_manifest(m);
+    assert_eq(is_ok(t), 1, "update_manifest_ok");
+    var line = "u@h:/ /mnt/a fuse.sshfs rw 0 0";
+    assert_streq(fuse_extract_field(line, strlen(line), 1), "/mnt/a", "fuse_field");
+    return 0;
+}
+
+# bootloader_list_loader_entries reads the directory it is given, on every target.
+fn test_loader_entries(): i64 {
+    println("-- a loader entries directory --");
+    var out: i64[4];
+    var dir = _targets_name(".d");
+    var entry = _targets_name(".d/a.conf");
+    assert_eq(xmkdir(dir, 0x1C0), 0, "entries_fx_mkdir");
+    var t, v = bootloader_list_loader_entries(dir, &out, 4);
+    assert_eq(is_ok(t), 1, "entries_empty_ok");
+    assert_eq(v, 0, "entries_empty_none");
+    var text = "title A\nlinux /vmlinuz\noptions quiet\n";
+    assert_eq(file_write_all(entry, text, strlen(text)), strlen(text), "entries_fx_write");
+    t, v = bootloader_list_loader_entries(dir, &out, 4);
+    #ifdef CYRIUS_TARGET_WIN
+    # With no stat to tell a file from anything else, it refuses rather than leave one out.
+    assert_eq(is_err_result(t), 1, "entries_windows_err");
+    assert_eq(drm_syserr_kind(v), DRM_ERR_IO, "entries_windows_kind");
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    assert_eq(is_ok(t), 1, "entries_one_ok");
+    assert_eq(v, 1, "entries_one");
+    assert_streq(bootloader_entry_id(out[0]), "a.conf", "entries_one_id");
+    assert_streq(bootloader_entry_linux(out[0]), "/vmlinuz", "entries_one_linux");
+    #endif
+    assert_eq(xunlink(entry), 0, "entries_fx_unlink");
+    assert_eq(xrmdir(dir), 0, "entries_fx_rmdir");
+    t, v = bootloader_list_loader_entries(dir, &out, 4);
+    assert_eq(is_err_result(t), 1, "entries_missing_dir_err");
+    return 0;
+}
+
+#ifndef CYRIUS_TARGET_LINUX
+# 1 if a Result is an Err of kind not_supported.
+fn _refused(t, v): i64 {
+    if (is_err_result(t) != 1) { return 0; }
+    return drm_syserr_kind(v) == DRM_ERR_NOT_SUPPORTED;
+}
+
+fn test_off_linux(): i64 {
+    println("-- off Linux: device model --");
+    var out: i64[8];
+    var t, v = drm_list_devices(&out, 8);
+    assert_eq(is_ok(t), 1, "cards_ok");
+    assert_eq(v, 0, "cards_none");
+    t, v = drm_list_render_nodes(&out, 8);
+    assert_eq(is_ok(t), 1, "render_nodes_ok");
+    assert_eq(v, 0, "render_nodes_none");
+    t, v = drm_open("/dev/dri/card0");
+    assert_eq(_refused(t, v), 1, "drm_open");
+    t, v = drm_get_driver_version(3);
+    assert_eq(_refused(t, v), 1, "drm_version");
+    t, v = drm_get_capability(3, DRM_CAP_PRIME);
+    assert_eq(_refused(t, v), 1, "drm_capability");
+    t, v = drm_supports_dumb_buffer(3);
+    assert_eq(_refused(t, v), 1, "drm_dumb_buffer");
+    t, v = drm_list_connectors(3, &out, 8);
+    assert_eq(_refused(t, v), 1, "drm_connectors");
+    t, v = udev_list_devices(0, &out, 8);
+    assert_eq(is_ok(t), 1, "udev_list_ok");
+    assert_eq(v, 0, "udev_list_none");
+    t, v = udev_get_device_info("/sys/devices/x");
+    assert_eq(_refused(t, v), 1, "udev_info");
+
+    println("-- off Linux: the deferred group --");   #skip-lint
+    t, v = journald_send("m", 6, "t");
+    assert_eq(_refused(t, v), 1, "journald_send");
+    t, v = journald_send_fields("m", 6, "t", 0, 0);
+    assert_eq(_refused(t, v), 1, "journald_send_fields");
+    t, v = journald_query(journald_filter_new());
+    assert_eq(_refused(t, v), 1, "journald_query");
+    t, v = journald_get_unit_logs("a.service", 5);
+    assert_eq(_refused(t, v), 1, "journald_unit_logs");
+    t, v = netns_run_ip(vec_new());
+    assert_eq(_refused(t, v), 1, "netns_run_ip");
+    t, v = netns_create_agent_netns(0);
+    assert_eq(_refused(t, v), 1, "netns_create");
+    t, v = netns_destroy_agent_netns(0);
+    assert_eq(_refused(t, v), 1, "netns_destroy");
+    t, v = netns_apply_nftables_ruleset(0, 0);
+    assert_eq(_refused(t, v), 1, "netns_nft");
+    t, v = bootloader_detect();
+    assert_eq(is_ok(t), 1, "bootloader_detect_ok");
+    assert_eq(v, BOOT_UNKNOWN, "bootloader_detect_unknown");
+    t, v = bootloader_list_boot_entries(&out, 8);
+    assert_eq(is_ok(t), 1, "boot_entries_ok");
+    assert_eq(v, 0, "boot_entries_none");
+    t, v = update_atomic_write("agnodrm-targets-x", "x", 1);
+    assert_eq(_refused(t, v), 1, "update_write");
+    t, v = update_atomic_copy("a", "b");
+    assert_eq(_refused(t, v), 1, "update_copy");
+    t, v = update_load_state("x");
+    assert_eq(_refused(t, v), 1, "update_load");
+    t, v = update_save_state(update_state_new(SLOT_A, "2026.1.1"), "x");
+    assert_eq(_refused(t, v), 1, "update_save");
+    t, v = update_get_current_slot();
+    assert_eq(_refused(t, v), 1, "update_slot");
+    t, v = update_check(update_config_new(), "2026.1.1");
+    assert_eq(_refused(t, v), 1, "update_check");
+    var man = update_manifest_new("2026.2.1", CHAN_STABLE, "2026-02-01");
+    vec_push(update_manifest_files(man), update_file_new("/var/lib/agnos/updates/x", _targets_sha(), 8));
+    t, v = update_apply(update_config_new(), man);
+    assert_eq(_refused(t, v), 1, "update_apply");
+    t, v = update_switch_slot(update_config_new(), SLOT_B);
+    assert_eq(_refused(t, v), 1, "update_switch");
+    t, v = update_rollback(update_config_new());
+    assert_eq(_refused(t, v), 1, "update_rollback");
+    t, v = update_mark_boot_attempt(update_config_new());
+    assert_eq(_refused(t, v), 1, "update_mark_attempt");
+    t, v = update_mark_boot_successful(update_config_new());
+    assert_eq(_refused(t, v), 1, "update_mark_successful");
+    t, v = fuse_list_mounts();
+    assert_eq(is_ok(t), 1, "fuse_list_ok");
+    assert_eq(vec_len(v), 0, "fuse_list_none");
+    t, v = fuse_parse_proc_mounts(&out, 8, 0);
+    assert_eq(is_ok(t), 1, "fuse_table_ok");
+    assert_eq(v, 0, "fuse_table_none");
+    t, v = fuse_get_status("/m");
+    assert_eq(is_ok(t), 1, "fuse_status_ok");
+    assert_eq(v, FUSE_NOT_MOUNTED, "fuse_status_not_mounted");
+    assert_eq(fuse_is_available(), 0, "fuse_unavailable");
+    t, v = fuse_mount("d", "/m", "/bin/x", 0);
+    assert_eq(_refused(t, v), 1, "fuse_mount");
+    t, v = fuse_unmount("/m");
+    assert_eq(_refused(t, v), 1, "fuse_unmount");
+    t, v = fuse_unmount_lazy("/m");
+    assert_eq(_refused(t, v), 1, "fuse_unmount_lazy");
+    t, v = fuse_validate_mountpoint("/m");
+    assert_eq(_refused(t, v), 1, "fuse_validate");
+    return 0;
+}
+#endif
+
+fn main(): i64 {
+    alloc_init();
+    println("================================================================");
+    println("  agnodrm on this target");
+    println("================================================================");
+    test_errno();
+    test_portable();
+    test_portable_others();
+    test_loader_entries();
+    #ifndef CYRIUS_TARGET_LINUX
+    test_off_linux();
+    #endif
+    println("");
+    var f = assert_summary();
+    if (f > 0) { return 1; }
+    return 0;
+}
+var r = main();
+sys_exit(r);

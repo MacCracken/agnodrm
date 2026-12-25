@@ -4,7 +4,7 @@ version = "${file:VERSION}"
 description = "agnodrm — AGNOS device / DRM model (udev enumeration + DRM/KMS device-node access)"
 license = "GPL-3.0-only"
 language = "cyrius"
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 repository = "https://github.com/MacCracken/agnodrm"
 
 [build]
@@ -19,8 +19,8 @@ output = "agnodrm"
 # agnodrm is the device/DRM model surviving the agnosys → agnodrm
 # decomposition (2026-06-19): error + util support, the udev/drm device
 # core, plus the deferred Linux-eccentric group (journald/netns/
-# bootloader/update/fuse) parked here post-v1 — no agnos story yet,
-# revisit then. The trust/security/storage/syscall/logging modules
+# bootloader/update/fuse) parked here post-v1. That group works
+# through Linux and answers `not_supported` anywhere else. The trust/security/storage/syscall/logging modules
 # moved to their proper homes (sigil / kavach / aegis / cyrius / sakshi)
 # and were removed. See the agnosticos decomposition plan.
 [lib]
@@ -38,7 +38,8 @@ modules = [
 
 # Profile bundle. `cyrius distlib core` reads `[lib.core]` and writes
 # `dist/agnodrm-core.cyr`. core = the device-access surface (error/util
-# support + udev/drm) that ai-hwaccel + mabda consume. The old domain
+# support + udev/drm), which soorat consumes and ai-hwaccel + mabda
+# are meant to. The old domain
 # profiles (security/storage/trust/system) were removed — those modules
 # moved out in the decomposition.
 [lib.core]

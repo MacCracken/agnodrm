@@ -9,7 +9,7 @@ agnodrm/
 │   ├── error.cyr  error kinds, errno mapping, Result helpers
 │   ├── util.cyr   subprocess capture, exclusive temp files, read/write, scratch memory
 │   ├── udev.cyr   device enumeration via udevadm
-│   ├── drm.cyr    DRM device enumeration, version and capability ioctls
+│   ├── drm.cyr    DRM cards and render nodes, version, capabilities, connectors and modes
 │   ├── journald.cyr  systemd journal send/query
 │   ├── netns.cyr  network namespace create/destroy, veth, nftables
 │   ├── bootloader.cyr  systemd-boot/GRUB detection, BLS entries, cmdline validation
@@ -22,7 +22,8 @@ agnodrm/
 │   ├── agnodrm-core.cyr  error + util + udev + drm
 │   └── *.deps            the stdlib leaves each bundle needs, read by `cyrius deps`
 ├── tests/
-│   ├── tcyr/      test_integration, and test_powercut for the A/B flows
+│   ├── tcyr/      test_integration, test_drm (a model of the DRM ioctls), test_powercut
+│   │              for the A/B flows, and test_targets, which also runs off Linux
 │   └── bcyr/      benchmarks (.bcyr)
 ├── fuzz/          parser fuzz harnesses (.fcyr)
 ├── scripts/       audit.sh, version-bump.sh, bench-history.sh, check-api-surface.sh,
@@ -65,7 +66,7 @@ needs only the stdlib leaves in its `.deps`.
                    └──────────────┬──────────────────────────┘
                                   │ sys_* helpers
                    ┌──────────────▼──────────────────────────┐
-                   │    Linux x86_64 / aarch64, or agnos      │
+                   │  Linux x86_64 / aarch64 (others refuse) │
                    └─────────────────────────────────────────┘
 ```
 
@@ -102,7 +103,8 @@ Never `return res_t;` or `return res_v;`: the payload alone reaches the caller a
 
 ## Memory Model
 
-- **`alloc()`** is a bump allocator and never frees, so it holds results the caller keeps.
+- **`alloc()`** is a bump allocator and never frees, so it holds results the caller keeps. It serves the caller's allocation scope when there is one, so a module global never keeps a pointer into it.
+- **An `_a` form** takes an Allocator for everything the call returns. Every DRM query has one.
 - **`_agnodrm_scratch_new` / `_agnodrm_scratch_free`** take scratch from `mmap` and give it back, on Linux. A working buffer goes here.
 - **`var buf[N]` inside a fn** is per-call stack storage until it passes the fn's frame budget, when it goes static with a compiler warning. Either way it is good for one call's work and never for a returned value.
 - No garbage collection and no reference counting.

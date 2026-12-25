@@ -7,6 +7,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-24
+
+**What the first consumer asked for.** soorat queries DRM devices through this library's core bundle, and its port filed four
+requests: a connector's modes, a bound on memory, a bundle that compiles for Windows, and a way to hold sigil in the same program.
+All four are here. The API grows from 331 to 393 public fns, additive. cyrius pin 6.7.18 → 6.7.24.
+
+⚠ **Consumer floor 6.6.10 → 6.7.23.** On 6.7.10 to 6.7.22 a program still builds if it does not call `drm_verinfo_to_json` or
+`update_state_to_json`, which are now derived with a form cyrius has since 6.7.23. Below 6.7.10 both bundles stop the build with
+a message, because a narrow struct field took 8 bytes there and the new connector query would misread the kernel.
+
+⚠ **Behaviour changes**
+
+- `update_state_to_json` writes every field, so `previous` is in it now, `null` or a string.
+- `result_print_err`, `is_syscall_err` and `wrap_syscall` print a deprecation warning at each call.
+- **On macOS what needs Linux is refused, or is an empty list, as on agnos.** 1.8.1 compiled there too, though its docs called
+  macOS unsupported, and it took the Linux path. So a call that needs no more than files may have worked, and is `not_supported`
+  now, `update_atomic_write`, `update_atomic_copy`, `update_load_state`, `update_save_state` and `update_check` among them. The
+  errno names hold Darwin's numbers, where they held Linux's. Neither release has been run on macOS.
+- On agnos `agnodrm_fsync` flushes the one file on a kernel from 1.57.18 on, where it flushed every filesystem. That comes with
+  cyrius 6.7.22.
+
+### Added
+
+- **`drm_list_connectors(fd, arr, max)`**: each connector's id, type, status, size in millimetres and every mode, with
+  `drm_conninfo_mode`, `drm_conninfo_preferred_mode`, `drm_modeinfo_name` and `drm_connector_type_str` to read them. It is read
+  only: no DRM master, no mode-setting, and it never asks the kernel to probe a display. It does not say which mode is showing.
+- **`drm_list_render_nodes(arr, max)`** lists `/dev/dri/renderD*`, which a caller can query without taking DRM master.
+- **An `_a` form of every DRM query** takes the Allocator that everything it returns comes from, an `Err`'s message included:
+  `drm_list_devices_a`, `drm_list_render_nodes_a`, `drm_open_a`, `drm_get_driver_version_a`, `drm_get_capability_a`,
+  `drm_supports_dumb_buffer_a` and `drm_list_connectors_a`. A call that fails gives back what it took. 1,000 rounds of all seven
+  from an arena, reset after each, leave the heap where it was.
+- **Windows builds.** Both bundles compile for x86_64 Windows, which 1.8.1's did not, and what needs Linux answers as it does on
+  agnos: a list is empty and a request is `not_supported`. `bootloader_list_loader_entries` is an `Err` there for a directory
+  with a `.conf` in it, since the stdlib has no `stat` on Windows. macOS, x86_64 and arm64, is built in CI from here on. See
+  [`002-platform-matrix.md`](docs/architecture/002-platform-matrix.md) for what has run and what has only been compiled.
+- **`drm_result_print_err`, `drm_is_syscall_err` and `drm_wrap_syscall`**, and the define **`AGNODRM_PREFIXED_ONLY`**, which
+  leaves out the three old names that sigil also has. Without it a program with both libraries runs one set for every caller.
+- `drm_verinfo_to_json_a` and `update_state_to_json_a`, which write from the caller's Allocator.
+- `DRM_CONN_DIN`, `DRM_CONN_DPI`, `DRM_CONN_WRITEBACK` and `DRM_CONN_SPI`, the four connector types that had no name here.
+- **`tests/tcyr/test_drm.tcyr`** runs the DRM queries against a model of the kernel's ioctls, and against `/sys/class/drm` on a
+  host with a card. **`tests/tcyr/test_targets.tcyr`** checks what the library answers off Linux.
+- `scripts/audit.sh --cross-build` and `--check-names`, run by the audit and by CI: every public fn built for Windows and macOS,
+  and the full bundle compiled beside sigil.
+
+### Changed
+
+- `drm_verinfo_to_json` and `update_state_to_json` are derived, and the two hand-written serializers are gone. The first writes
+  the same bytes as before.
+- Small working buffers that came from the heap and stayed there are on the stack: a stat, a tool's exit status, a prefix
+  length. `drm_open`, `drm_get_capability` and `drm_supports_dumb_buffer` no longer grow the heap at all when they succeed.
+- `consumer-integration.yml`, paused since June, builds the core bundle into soorat and runs its DRM test. It is started by
+  hand.
+- The LICENSE notice now says version 3 only, as the manifest always did.
+- README, SECURITY.md, the platform matrix and the module notes say what the library does on each target, and that it has a
+  consumer.
+
+### Deprecated
+
+- `result_print_err`, `is_syscall_err` and `wrap_syscall`: use the `drm_` names. They go at 2.0.0.
+
+### Fixed
+
+- **`bootloader_validate_kernel_cmdline` could pass a listed parameter.** Its denylist was a hashmap kept in a global. If the
+  first call ran inside a caller's allocation scope (`alloc_push`, new in cyrius 6.7.19), the scope took the map's memory back,
+  and once that was reused `quiet rd.break`, refused a moment before, came back `Ok(0)`. The list is static storage now. Neither
+  this nor the next is in the core bundle, the only one a consumer takes today.
+- **`journald_send` could fail for good** in the same way: its socket address was built once and kept, and after a scope took it
+  back every send was `EINVAL`. It is built for each send.
+- With no memory for its message, `drm_syserr_new` stored through a null pointer and crashed. It returns the packed form now.
+- The capability map left `sys_getdents64` out of `drm`, since its pattern allowed no digits in a name.
+- Four tests could fail on a loaded machine, under qemu most of all. Two gave a quick tool 50 or 100 ms to finish, and have 5 s
+  now. Two gave a tool that hangs 100 or 500 ms to write its line first, and have 2 s. The tests of a hung `efibootmgr` and a
+  hung `dd` could pass because another tool was slow, so the hung one is now the only one that runs. For a hung BootNext write,
+  which needs the others, the test now sees the write tried.
+- The DRM queries could have kept their scratch memory with every test green. `test_integration` and `test_drm` now end by
+  comparing what the process has mapped with what it had at the start.
+- A comment in `scripts/audit.sh` named an issue file that had moved.
+
+### Performance
+
+- **The toolchain makes 22 of the 23 benchmarks 27% to 86% faster.** 1.8.1 on its own pin and 1.9.0 on 6.7.24, run in turn three
+  times: `parse_subsystem` 125 → 17 ns, `streq_16ch` 148 → 29 ns, `udev_parse_block` 4.8 → 2.5 µs, `parse_bls_entry` 5.1 → 2.4
+  µs. `ok_create` stays at 4 ns.
+- **1.9.0's own changes move one row.** Against 1.8.1's source on 6.7.24, `validate_cmdline_safe` went from 1006 to 915 ns, 989
+  to 858 at best, now that the denylist is not a hashmap. No other row's best time moved by more than the runs differ among
+  themselves.
+- The machine was busy throughout, and for the row in `bench-history.csv` too. 1.8.1's row there comes from a quieter one, so do
+  not compare the two.
+- The x86_64 binary is 21,416 B, from 33,480. That is the toolchain's too: 1.8.1's source comes to the same size on 6.7.24.
+
+**Verified:** on x86_64, 1,986 assertions in the integration suite, 7,729 in the power-cut walk, 313 in the DRM tests and 52 in
+the target tests; under `qemu-aarch64` 1,987, 7,729, 305 and 52, since qemu does not translate the connector ioctls. The target
+tests pass 96 of 96 as a Windows program under wine and 98 of 98 as an agnos one under mirshi. The macOS builds have not been
+run. All ten fuzz harnesses pass. Of 103 mutants of the new code 98 fail a test: four of the others need the kernel to refuse a
+memory mapping, and one only makes a search longer. With each of the 41 releases of scratch memory taken out in turn, 38 fail a
+test: the other three need a refused mapping or a process with no descriptor left. On an amdgpu card with four connectors,
+`drm_list_connectors` agrees with `/sys/class/drm`. soorat's DRM test passes on the new core bundle, on 6.7.24 and on its own
+6.7.18.
+
 ## [1.8.1] — 2026-11-06
 
 **The rest of what is local.** `bootloader_list_boot_entries` reads `bootctl list --json`, the five parsers with no harness are

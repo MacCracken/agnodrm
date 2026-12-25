@@ -4,8 +4,8 @@ Thank you for your interest in contributing.
 
 ## Prerequisites
 
-- [Cyrius](https://github.com/MacCracken/cyrius) toolchain pinned in `cyrius.cyml` (currently **6.7.18**; consumers need ≥ 6.6.10; install via `curl -sSfL https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | sh`, then `cyriusly use $(grep -oP '(?<=^cyrius = ")[^"]+' cyrius.cyml)`)
-- Linux x86_64 (primary host) or aarch64 (cross-build via `cycc_aarch64`, renamed from `cc5_aarch64` in Cyrius 6.0); macOS and Windows are not supported: see the roadmap
+- [Cyrius](https://github.com/MacCracken/cyrius) toolchain pinned in `cyrius.cyml` (currently **6.7.24**; consumers need ≥ 6.7.23, or ≥ 6.7.10 without the JSON writers; install via `curl -sSfL https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | sh`, then `cyriusly use $(grep -oP '(?<=^cyrius = ")[^"]+' cyrius.cyml)`)
+- Linux x86_64 (primary host) or aarch64 (cross-build via `cycc_aarch64`, renamed from `cc5_aarch64` in Cyrius 6.0); the bundles also compile for agnos, Windows and macOS: see the [platform matrix](docs/architecture/002-platform-matrix.md)
 - `./lib/` is gitignored — populated on first build by `cyrius deps` from the `[deps] stdlib` list
 
 ## Development Workflow
@@ -27,6 +27,8 @@ Thank you for your interest in contributing.
 | `cyrius deps` | Vendor the pinned stdlib into `./lib/` (gitignored) |
 | `cyrius build src/main.cyr build/agnodrm` | Compile |
 | `cyrius build --aarch64 src/main.cyr build/agnodrm-aarch64` | Cross-build for aarch64 |
+| `scripts/audit.sh --cross-build <source...>` | Build for Windows and macOS, and check the logs |
+| `scripts/audit.sh --check-names` | `dist/agnodrm.cyr` beside `lib/sigil.cyr`: no name defined twice |
 | `cyrius run src/main.cyr` | Compile + run |
 | `cyrius check src/<module>.cyr` | Syntax check |
 | `cyrius test` | Run `tests/tcyr/*.tcyr` |
@@ -51,14 +53,14 @@ The 1.0 surface is **frozen** — adding new modules is rare and requires a majo
 5. Register the module in `cyrius.cyml`'s `[lib] modules` list in declared order (per ADR-003 — **not** `[build] modules`)
 6. If it belongs in the device-model core, add it to `[lib.core]` too
 7. Run `cyrius distlib && cyrius distlib core` to refresh both bundles
-8. Add integration assertions in `tests/tcyr/test_integration.tcyr` (at least 5 per module)
+8. Add integration assertions in `tests/tcyr/test_integration.tcyr` (at least 5 per module), and what it answers off Linux to `tests/tcyr/test_targets.tcyr`
 9. Add a fuzz harness in `fuzz/<module>_<parser>.fcyr` if the module exposes a parser
 10. Update `README.md`, `CLAUDE.md`, `docs/architecture/overview.md` module tables; the auto-generated `api-surface-1.0.md` + `capability-map.md` pick up the new fns on next regen
 
 ## Cyrius Conventions
 
 - Default type is i64. Multi-width primitives are available (`i8`/`i16`/`i32`/`i64`)
-- Structs: heap-allocated via `alloc()`, with `#derive(accessors)`. `src/` has 15, in 7 modules. Serializers are hand-rolled: `#derive(Serialize)` prints a cstring field as its address
+- Structs: heap-allocated via `alloc()`, with `#derive(accessors)`. `src/` has 17, in 7 modules. A serializer is `#derive(Serialize, writer)`, with a string field typed `: cstring`. A struct the kernel fills has typed narrow fields, and an `#assert` on its size
 - Strings: null-terminated C strings at boundaries; `lib/str.cyr` fat pointers (`Str`) internally. Parsers built on `str_split` expect `Str`, not cstring — wrap with `str_from(cstr)` when calling from outside
 - Error propagation (a Result is a register pair since cyrius 6.6.0): `var res_t, res_v = f(); if (is_err_result(res_t) == 1) { return Err(res_v); }` — never `return res_v;`, which hands the caller the payload as a tag so an `Err` reads as success
 - Release fds / temp files on every exit path of a fn that returns a Result. `defer` is safe for that since cyrius 6.6.7, below the consumer floor; existing code releases explicitly (see CLAUDE.md)
@@ -67,6 +69,7 @@ The 1.0 surface is **frozen** — adding new modules is rare and requires a majo
 - Reserved keywords (cannot be used as var names): `match`, `default`, `shared`, `in`, `secret`
 - Max 6 function parameters — 7+ trigger a create/set split (CLAUDE.md)
 - `#define LINUX` at the top of a file is a legacy no-op — no stdlib file reads it at cyrius 6.6.20; the target is the compiler's predefined `CYRIUS_TARGET_*` / `CYRIUS_ARCH_*`. Existing lines are harmless; new files don't need one
+- OS-gated code asks `#ifdef CYRIUS_TARGET_LINUX`, with an answer in the `#ifndef` arm: `Ok(0)` for a question, `not_supported` for a request
 - Arch-gated blocks, if one is ever needed again, use `#ifdef CYRIUS_ARCH_X86 / AARCH64` (NOT `#ifplat` — see [`docs/development/issues/archive/2026-05-09-cyrius-ifplat-codegen.md`](docs/development/issues/archive/2026-05-09-cyrius-ifplat-codegen.md)). Prefer the stdlib's per-target `SYS_*` / `O_*` names and `sys_*` helpers, which make most arch gating unnecessary
 
 ## Code Style

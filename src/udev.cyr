@@ -354,10 +354,10 @@ fn _udev_parse_db(output, textlen, subsystem_filter, result_arr, max_devices): i
 # last block with a truncated N: line, and hand the caller the wrong device node (audit
 # F-37). The capture buffer is released on return; the devices are heap copies.
 fn udev_list_devices(subsystem_filter, result_arr, max_devices): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return Ok(0);                # agnos has no udev/udevadm — no devices to enumerate
+    #ifndef CYRIUS_TARGET_LINUX
+    return Ok(0);                # udev is Linux's: no devices to enumerate
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (_agnodrm_out_ok(result_arr, max_devices) != 1) {
         return drm_err_invalid_argument("result array is null or max_devices is negative");
     }
@@ -408,10 +408,10 @@ fn udev_get_device_info(syspath): i64 {
         return drm_err_invalid_argument("syspath cannot be empty");
     }
 
-    #ifdef CYRIUS_TARGET_AGNOS
-    return drm_err_not_supported("udev device query (agnos has no udev/udevadm)");
+    #ifndef CYRIUS_TARGET_LINUX
+    return drm_err_not_supported("udev device query (no udevadm)");
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
+    #ifdef CYRIUS_TARGET_LINUX
     if (load8(syspath) != 47) {
         return drm_err_invalid_argument("syspath must be absolute");
     }
